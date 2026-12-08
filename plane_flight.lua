@@ -3,65 +3,46 @@
 --@server
 
 -------------------------------------------------------------------------------
--- ЛЕТАЛКА (серверный чип).
+-- Простой полёт пропа. Никакой физики самолёта — просто двигаем проп.
 --
--- ПОДКЛЮЧЕНИЕ (проводами Wire):
---   [Plane]  -> проп-корпус самолёта (entity)
---   [Seat]   -> кресло / vehicle (entity)
+-- ПОДКЛЮЧЕНИЕ:
+--   [Plane] -> проп (entity)        что двигать
+--   [Seat]  -> кресло (entity)      опционально: в нём сидит пилот
 --
--- Садится владелец чипа (owner) или игрок из [Seat] -> управление включается.
--- Никаких анимаций: чип только двигает физику пропа.
---
--- УПРАВЛЕНИЕ (как в War Thunder, и мышью, и WASD):
---   мышь   — нос тянется за взглядом (тангаж + крен)
---   W / S  — нос вниз / вверх (перекрывает мышь по тангажу)
---   A / D  — крен влево / вправо
---   SHIFT  — газ больше, CTRL — газ меньше
---
--- Удар о мир -> урон пилоту по скорости удара.
+-- УПРАВЛЕНИЕ (когда owner в кресле / рядом):
+--   мышь        — куда смотрит, туда и летит
+--   SHIFT       — быстрее
+--   CTRL        — медленнее
 -------------------------------------------------------------------------------
 
-local G        = 600     -- гравитация
-local CRUISE   = 2000    -- скорость, где подъёмная сила = весу
-local VMAX     = 4200    -- предел на полном газу
-local THRUST   = 1600    -- тяга при 100% газа
-local THR_RATE = 0.9     -- ход газа, доля/с
-local MAXBANK  = 78
-local MAXPITCH = 85
+local MINSPD, MAXSPD = 400, 5000
+local ACCEL = 2000        -- разгон/торможение, u/s^2
+local TURN = 6            -- резкость поворота
 
-local st = { pitch = 0, yaw = 0, bank = 0, throttle = 0 }
-
--- Shift / Ctrl; если их нет в этой сборке — Space / Ctrl(присед)
-local K_GAS_UP   = IN_KEY.SPEED or IN_KEY.JUMP
-local K_GAS_DOWN = IN_KEY.WALK or IN_KEY.DUCK
+local st = { pitch = 0, yaw = 0, bank = 0, speed = MINSPD }
+local cfgPlaneIn, cfgSeatIn
 
 local plane, phys, pilot
-local group = {}          -- все физические пропы связки (weld и т.п.)
-local onGround = false
 local nextFind = 0
 local lastCrash = -10
-local engineWanted = false
 
-local cfg = { planeIn = nil, seatIn = nil, engine = nil, throttleIn = nil, crashDmg = 1 }
+local K_UP   = IN_KEY.SPEED or IN_KEY.JUMP
+local K_DOWN = IN_KEY.WALK or IN_KEY.DUCK
 
 -------------------------------------------------------------------------------
--- Wire-порты
+-- Wire
 -------------------------------------------------------------------------------
 if wire then
 	wire.adjustInputs(
-		{ "Plane", "Seat", "Engine", "Throttle", "CrashDamage" },
-		{ "entity", "entity", "number", "number", "number" },
-		{ "Проп самолёта", "Кресло (в нём сидит пилот)", "Мотор 0/1 (по умолчанию авто)",
-		  "Газ 0..1 (иначе Shift/Ctrl)", "Урон при ударе 0..3 (0 = выкл)" }
+		{ "Plane", "Seat" },
+		{ "entity", "entity" },
+		{ "Проп самолёта", "Кресло (опционально)" }
 	)
 	wire.adjustOutputs(
-		{ "Plane", "Speed", "SpeedKmh", "Altitude", "Vario", "Throttle",
-		  "Engine", "Pitch", "Roll", "Yaw", "Stall", "OnGround", "Pilot" },
-		{ "entity", "number", "number", "number", "number", "number",
-		  "number", "number", "number", "number", "number", "number", "entity" },
-		{ "Проп самолёта", "Скорость u/s", "Скорость км/ч", "Высота u",
-		  "Вертикальная скорость", "Газ 0..1", "Мотор 0/1", "Тангаж", "Крен",
-		  "Курс", "Сваливание 0..1", "На земле 0/1", "Пилот (nil если нет)" }
+		{ "Plane", "Speed", "SpeedKmh", "Altitude", "Pitch", "Roll", "Yaw" },
+		{ "entity", "number", "number", "number", "number", "number", "number" },
+		{ "Проп", "Скорость u/s", "Скорость км/ч", "Высота u",
+		  "Тангаж", "Крен", "Курс" }
 	)
 end
 
@@ -73,24 +54,12 @@ local clamp = math.clamp or function(v, a, b)
 	return v
 end
 
-local function num(v, def)
-	v = tonumber(v)
-	if v == nil or v ~= v then return def end
-	return v
-end
-
 local function valid(e)
 	return e ~= nil and e.isValid ~= nil and e:isValid()
 end
 
 local function angDiff(a, b)
 	return (a - b + 180) % 360 - 180
-end
-
-local function hasPhys(e)
-	if not valid(e) then return false end
-	local ok, p = pcall(function() return e:getPhysicsObject() end)
-	return ok and p ~= nil and p.isValid ~= nil and p:isValid() == true
 end
 
 local function physOf(e)
@@ -101,164 +70,78 @@ local function physOf(e)
 end
 
 -------------------------------------------------------------------------------
--- Поиск пропа / кресла / пилота
+-- Поиск
 -------------------------------------------------------------------------------
-local function linked(ent)
-	local out = {}
-	if not valid(ent) then return out end
-	local ok, tbl = pcall(function() return constraint.getTable(ent) end)
-	if not ok or not istable(tbl) then return out end
-	for _, c in pairs(tbl) do
-		if istable(c) and istable(c.Entity) then
-			for _, e in pairs(c.Entity) do
-				if valid(e) and hasPhys(e) then out[#out + 1] = e end
-			end
-		end
-	end
-	return out
-end
-
 local function findPlane()
-	if hasPhys(cfg.planeIn) then return cfg.planeIn end
+	if physOf(cfgPlaneIn) then return cfgPlaneIn end
 
-	-- самый тяжёлый физический проп, привязанный к процессору
-	local best, bestMass
-	for _, e in ipairs(linked(chip())) do
-		local m = 0
-		pcall(function() m = num(e:getMass(), 0) end)
-		if best == nil or m > bestMass then best, bestMass = e, m end
-	end
-	if best then return best end
-
-	-- иначе рядом с чипом
 	local ok, near = pcall(function()
 		return find.inSphere(chip():getPos(), 400, { chip() })
 	end)
 	if ok and near then
+		local best, bestMass
 		for _, e in ipairs(near) do
-			if hasPhys(e) then
+			if physOf(e) then
 				local m = 0
-				pcall(function() m = num(e:getMass(), 0) end)
+				pcall(function() m = e:getMass() or 0 end)
 				if best == nil or m > bestMass then best, bestMass = e, m end
 			end
 		end
+		return best
 	end
-	return best
-end
-
-local function isPilot(p)
-	return valid(p) and p.isPlayer ~= nil and p:isPlayer() and p:isAlive()
 end
 
 local function findPilot()
-	-- 1) явное кресло
-	if valid(cfg.seatIn) then
-		local ok, players = pcall(function() return find.allPlayers() end)
-		if ok and players then
-			for _, p in ipairs(players) do
-				if isPilot(p) and p:inVehicle() then
-					local ok2, v = pcall(function() return p:getVehicle() end)
-					if ok2 and valid(v) and v == cfg.seatIn then return p end
-				end
+	if not valid(plane) then return nil end
+
+	local ok, players = pcall(function() return find.allPlayers() end)
+	if ok and players then
+		for _, p in ipairs(players) do
+			if valid(p) and p:isAlive() and p:inVehicle() then
+				local ok2, v = pcall(function() return p:getVehicle() end)
+				if ok2 and valid(v) and v == cfgSeatIn then return p end
 			end
 		end
 	end
 
-	-- 2) кресло/vehicle, привязанное к процессору или пропу
-	local function seatedIn(list, p)
-		if not (isPilot(p) and p:inVehicle()) then return false end
-		local ok, v = pcall(function() return p:getVehicle() end)
-		if not ok or not valid(v) then return false end
-		for _, e in ipairs(list) do
-			if e == v then return true end
-		end
-		return false
-	end
-
-	local okP, players = pcall(function() return find.allPlayers() end)
-	if okP and players then
-		local cand = linked(chip())
-		for _, e in ipairs(linked(plane)) do cand[#cand + 1] = e end
-		cand[#cand + 1] = plane
-		for _, p in ipairs(players) do
-			if seatedIn(cand, p) then return p end
-		end
-	end
-
-	-- 3) владелец рядом (для отладки без кресла)
 	local o = owner()
-	if isPilot(o) and valid(plane) then
+	if valid(o) and o:isAlive() then
 		local ok3, d = pcall(function() return (o:getPos() - plane:getPos()):getLength() end)
-		if ok3 and d < 700 and not o:inVehicle() then return o end
+		if ok3 and d < 700 then return o end
 	end
 	return nil
 end
 
 -------------------------------------------------------------------------------
--- Урон при ударе
+-- Захват
 -------------------------------------------------------------------------------
-local function onCrash(cd)
-	if not valid(plane) then return end
-	local now = timer.curtime()
-	if now - lastCrash < 0.7 or cfg.crashDmg <= 0 then return end
-
-	local impact = num(cd and cd.Speed, 0)
-	local okV, ov = pcall(function() return cd.OurOldVelocity end)
-	if okV and ov and ov.getLength then
-		impact = math.max(impact, ov:getLength())
-	end
-	if impact < 500 then return end
-
-	lastCrash = now
-	local dmg = (impact - 500) ^ 1.15 * 0.03 * cfg.crashDmg
-
-	if not isPilot(pilot) then return end
-	local ok, hp = pcall(function() return pilot:getHealth() end)
-	if not ok then return end
-
-	hp = hp - dmg
-	if hp <= 0 then
-		pcall(function() pilot:kill() end)
-	else
-		pcall(function() pilot:setHealth(hp) end)
-	end
-end
-
--------------------------------------------------------------------------------
--- Захват / отпускание
--------------------------------------------------------------------------------
-local function buildGroup()
-	group = {}
-	if not valid(plane) then return end
-	local list = { plane }
-	for _, e in ipairs(linked(plane)) do
-		if e ~= plane then list[#list + 1] = e end
-	end
-	for _, e in ipairs(list) do
-		local p = physOf(e)
-		if p then group[#group + 1] = p end
-	end
-end
-
 local function attach(ent)
-	if not hasPhys(ent) then return false end
-	if hasPermission and not hasPermission("entities.setVelocity", ent) then
-		printConsole("Plane: нет прав entities.setVelocity на проп.")
-		return false
-	end
-
 	plane = ent
 	phys = physOf(ent)
-	local ang = ent:getAngles()
-	st.pitch, st.yaw, st.bank = ang[1], ang[2], 0
-	st.throttle = 0
+	local a = ent:getAngles()
+	st.pitch, st.yaw, st.bank = a[1], a[2], 0
+	st.speed = MINSPD
 
 	pcall(function() phys:enableGravity(false) end)
 	pcall(function() phys:setDamping(0, 0) end)
-	pcall(function() ent:addCollisionListener(onCrash) end)
-	buildGroup()
+	pcall(function() phys:setAngleVelocity(Vector(0, 0, 0)) end)
 
-	printConsole("Plane: готово. Садись в кресло (W/S — тангаж, A/D — крен, Shift/Ctrl — газ).")
+	-- урон при ударе (можно удалить эти 12 строк)
+	pcall(function()
+		ent:addCollisionListener(function(cd)
+			local now = timer.curtime()
+			if now - lastCrash < 0.8 then return end
+			local imp = tonumber(cd and cd.Speed) or 0
+			if imp < 700 then return end
+			lastCrash = now
+			local p = pilot
+			if not valid(p) or not p:isAlive() then return end
+			local hp = p:getHealth() - (imp - 700) * 0.08
+			if hp <= 0 then p:kill() else p:setHealth(hp) end
+		end)
+	end)
+
+	printConsole("Plane: готово. Мышь — куда лететь, SHIFT/CTRL — скорость.")
 	return true
 end
 
@@ -273,26 +156,21 @@ local function detach()
 		end
 	end
 	plane, phys, pilot = nil, nil, nil
-	group = {}
 end
 
 -------------------------------------------------------------------------------
 -- Входы
 -------------------------------------------------------------------------------
+-- (заполняются из Wire-входов)
+
 if wire then
 	hook.add("Input", "cfg", function(name, value)
 		if name == "Plane" then
-			cfg.planeIn = value
+			cfgPlaneIn = value
 			nextFind = 0
 		elseif name == "Seat" then
-			cfg.seatIn = value
+			cfgSeatIn = value
 			nextFind = 0
-		elseif name == "Engine" then
-			cfg.engine = num(value, 0) >= 0.5
-		elseif name == "Throttle" then
-			cfg.throttleIn = clamp(num(value, 0), 0, 1)
-		elseif name == "CrashDamage" then
-			cfg.crashDmg = clamp(num(value, 1), 0, 3)
 		end
 	end)
 end
@@ -305,7 +183,6 @@ local telAcc = 0
 hook.add("Tick", "flight", function()
 	local now = timer.curtime()
 
-	-- поиск раз в секунду
 	if now >= nextFind then
 		nextFind = now + 1
 		if not valid(plane) or not phys or not phys:isValid() then
@@ -314,7 +191,6 @@ hook.add("Tick", "flight", function()
 			if found then attach(found) end
 		end
 		pilot = findPilot()
-		if valid(plane) then buildGroup() end
 	end
 
 	if not valid(plane) or not phys or not phys:isValid() then return end
@@ -324,155 +200,59 @@ hook.add("Tick", "flight", function()
 
 	pcall(function() phys:wake() end)
 
-	local vel = plane:getVelocity()
-	local spd = vel:getLength()
+	-- ===== управление ======================================================
+	local flying = valid(pilot) and pilot:isAlive()
 
-	-- ===== газ =============================================================
-	if cfg.engine == nil then engineWanted = isPilot(pilot) else engineWanted = cfg.engine end
-
-	if engineWanted then
-		if cfg.throttleIn ~= nil then
-			st.throttle = cfg.throttleIn
-		elseif isPilot(pilot) then
-			if pilot:keyDown(K_GAS_UP) then st.throttle = st.throttle + THR_RATE * dt end
-			if pilot:keyDown(K_GAS_DOWN) then st.throttle = st.throttle - THR_RATE * dt end
-		end
-	else
-		st.throttle = st.throttle - THR_RATE * 2 * dt
-	end
-	st.throttle = clamp(st.throttle, 0, 1)
-
-	-- ===== земля ===========================================================
-	local halfH = 40
-	local okB, mn = pcall(function() return plane:getCollisionBounds() end)
-	if okB and mn then halfH = clamp(math.abs(mn[3]), 24, 400) end
-	local okT, tr = pcall(function()
-		return trace.line(plane:getPos(), plane:getPos() - Vector(0, 0, halfH + 40), { plane })
-	end)
-	onGround = (okT and tr and tr.Hit) and true or false
-
-	-- ===== рули ============================================================
-	local authority = clamp(spd / 1400, 0.08, 1)
-	local wantPitch, wantBank = st.pitch, st.bank
-
-	if isPilot(pilot) then
-		-- мышь: нос за взглядом
+	if flying then
 		local okA, aim = pcall(function() return pilot:getAimVector() end)
 		if okA and aim then
 			local aimYaw = math.deg(math.atan2(aim[2], aim[1]))
 			local aimPitch = -math.deg(math.asin(clamp(aim[3], -1, 1)))
-			local dYaw = angDiff(aimYaw, st.yaw)
-			if math.abs(aimPitch - st.pitch) > 2 then wantPitch = aimPitch end
-			if math.abs(dYaw) > 3 then
-				wantBank = clamp(dYaw * 2.2, -MAXBANK, MAXBANK)
-			end
+
+			local dy = angDiff(aimYaw, st.yaw)
+			st.yaw = (st.yaw + dy * math.min(1, TURN * dt)) % 360
+			st.pitch = clamp(st.pitch + (aimPitch - st.pitch) * math.min(1, TURN * dt), -85, 85)
+			st.bank = st.bank + (clamp(dy * 2, -70, 70) - st.bank) * math.min(1, 5 * dt)
 		end
 
-		-- WASD: жёстко перекрывает мышь на своей оси
-		if pilot:keyDown(IN_KEY.FORWARD) then wantPitch = 45 end
-		if pilot:keyDown(IN_KEY.BACK) then wantPitch = -45 end
-
-		local rollIn = 0
-		if pilot:keyDown(IN_KEY.MOVELEFT) then rollIn = rollIn + 1 end
-		if pilot:keyDown(IN_KEY.MOVERIGHT) then rollIn = rollIn - 1 end
-		if rollIn ~= 0 then wantBank = rollIn * 70 end
+		if pilot:keyDown(K_UP) then st.speed = st.speed + ACCEL * dt end
+		if pilot:keyDown(K_DOWN) then st.speed = st.speed - ACCEL * dt end
 	else
-		wantBank = 0
-		wantPitch = wantPitch * (1 - 1.5 * dt)
+		-- без пилота: выравниваемся и тормозим
+		st.pitch = st.pitch * (1 - 1.5 * dt)
+		st.bank = st.bank * (1 - 1.5 * dt)
+		st.speed = math.max(0, st.speed - ACCEL * dt)
 	end
+	st.speed = clamp(st.speed, 0, MAXSPD)
 
-	if onGround then
-		wantBank = 0
-		if st.pitch > 0 then wantPitch = 0 end
-	end
-
-	-- крен
-	st.bank = st.bank + clamp((wantBank - st.bank) * 4 * dt, -170 * dt, 170 * dt)
-	st.bank = clamp(st.bank, -MAXBANK, MAXBANK)
-
-	-- тангаж
-	local pRate = clamp((wantPitch - st.pitch) * 2.8, -90, 90)
-	st.pitch = clamp(st.pitch + pRate * authority * dt, -MAXPITCH, MAXPITCH)
-
-	-- вираж от крена
-	local yawRate = 0
-	if spd > 200 then
-		yawRate = math.deg(math.atan(G * math.tan(math.rad(st.bank)) / spd))
-	end
-	yawRate = clamp(yawRate, -70, 70)
-	st.yaw = (st.yaw + yawRate * dt) % 360
-
-	-- ===== ориентация ======================================================
+	-- ===== двигаем проп ====================================================
 	local ang = Angle(st.pitch, st.yaw, st.bank)
 	pcall(function() phys:setAngles(ang) end)
-	pcall(function() phys:setAngleVelocity(Vector(0, 0, 0)) end)
 
-	-- ===== силы ============================================================
-	local fwd = ang:getForward()
-	local up = ang:getUp()
-	local left = up:cross(fwd)
+	local vel = ang:getForward() * st.speed
 
-	local acc = fwd * (THRUST * st.throttle)
-
-	local dragK = THRUST / (VMAX * VMAX)
-	if spd > 1 then
-		acc = acc - vel:getNormalized() * (dragK * spd * spd)
+	-- не втыкаемся в землю
+	local okP, pos = pcall(function() return plane:getPos() end)
+	if okP and pos and pos[3] < 80 and vel[3] < 0 then
+		vel = Vector(vel[1], vel[2], 0)
 	end
 
-	local lift = clamp((spd / CRUISE) ^ 2, 0, 1.35) / math.max(math.cos(math.rad(st.bank)), 0.25)
-	lift = math.min(lift, 7)
-	acc = acc + up * (G * lift)
-	acc = acc + Vector(0, 0, -G)
-
-	if spd > 1 and plane.worldToLocalVector then
-		local okL, loc = pcall(function() return plane:worldToLocalVector(vel) end)
-		if okL and loc then
-			acc = acc + left * (loc[2] * 2 * authority)
-		end
-	end
-
-	local newVel = vel + acc * dt
-
-	if onGround then
-		if newVel[3] < 0 then newVel[3] = 0 end
-		if st.throttle < 0.05 and spd < 60 then newVel = Vector(0, 0, 0) end
-	end
-
-	if newVel:getLength() > VMAX * 1.6 then
-		newVel = newVel:getNormalized() * (VMAX * 1.6)
-	end
-
-	-- двигаем весь проп (и сваренные с ним части)
-	if #group > 0 then
-		for _, p in ipairs(group) do
-			if p.isValid and p:isValid() then
-				pcall(function() p:setVelocity(newVel) end)
-			end
-		end
-	else
-		pcall(function() phys:setVelocity(newVel) end)
-	end
+	pcall(function() phys:setVelocity(vel) end)
 
 	-- ===== телеметрия 10 Гц ================================================
 	telAcc = telAcc + dt
 	if wire and telAcc >= 0.1 then
 		telAcc = 0
-		local pos = plane:getPos()
 		local a = plane:getAngles()
+		local p = plane:getPos()
 		local function push(n, v) pcall(function() wire.triggerOutput(chip(), n, v) end) end
-		push("Speed", spd)
-		push("SpeedKmh", spd / 39.37 * 3.6)
-		push("Altitude", pos[3])
-		push("Vario", newVel[3])
-		push("Throttle", st.throttle)
-		push("Engine", engineWanted and 1 or 0)
+		push("Plane", plane)
+		push("Speed", st.speed)
+		push("SpeedKmh", st.speed / 39.37 * 3.6)
+		push("Altitude", p[3])
 		push("Pitch", a[1])
 		push("Roll", st.bank)
 		push("Yaw", a[2] % 360)
-		push("Stall", clamp(1 - spd / 900, 0, 1))
-		push("OnGround", onGround and 1 or 0)
-		push("Plane", plane)
-		if isPilot(pilot) then push("Pilot", pilot) end
 	end
 end)
 
