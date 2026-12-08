@@ -1,209 +1,209 @@
---@name Plane: HUD
+--@name Plane: HUD + Camera
 --@author samaglotik
---@shared
+--@client
 
 -------------------------------------------------------------------------------
--- HUD (общий чип). Положи на второй процессор, включи Client.
+-- КАМЕРА и ПРИЦЕЛ (клиент). Второй чип, вместе с Plane: Flight.
 --
--- Соедини проводом:  Plane: Flight  [Plane]  ->  Plane: HUD  [Plane]
--- (если провода нет — HUD поищет самолёт рядом с собой)
+-- Как в War Thunder:
+--   * камера сзади самолёта, но НЕ приклеена к носу —
+--     мышью ты крутишь обзор вокруг самолёта;
+--   * курсор на экране показывает, куда лететь;
+--   * самолёт сам доворачивает туда (это делает серверный чип).
 --
--- К процессору привяжи starfall_hud (Use по HUD'у) — иначе ничего не видно.
+-- Требует starfall_hud, привязанный к процессору.
 --
--- Показывает: скорость, высоту, вариометр, тангаж, крен, курс, STALL.
+-- Входы (wire): [Plane] <- проп самолёта (от Plane: Flight [Plane])
 -------------------------------------------------------------------------------
 
-local NET = "planehud"
-
--------------------------------------------------------------------------------
--- SERVER: получить самолёт и отправить своей же клиентской половине
--------------------------------------------------------------------------------
-if SERVER then
-
-	local planeIn
-	local plane
-
-	hook.add("Input", "planein", function(name, value)
-		if name == "Plane" then planeIn = value end
-	end)
-
-	local function hasPhys(e)
-		if e == nil or e.isValid == nil or not e:isValid() then return false end
-		local ok, m = pcall(function() return e:getMass() end)
-		return ok and m ~= nil
-	end
-
-	-- если провода нет — ищем самый здоровый физический рядом с чипом
-	local function autoFind()
-		local ok, near = pcall(function()
-			return find.inSphere(chip():getPos(), 500, { chip() })
-		end)
-		if not ok or not near then return nil end
-		local best, bestMass
-		for _, e in ipairs(near) do
-			if hasPhys(e) then
-				local ok2, m = pcall(function() return e:getMass() end)
-				m = (ok2 and tonumber(m)) or 0
-				if best == nil or m > bestMass then best, bestMass = e, m end
-			end
-		end
-		return best
-	end
-
-	local acc = 0
-	hook.add("Tick", "hudsrv", function()
-		local dt = game.getTickInterval()
-		if not dt or dt <= 0 then dt = 1 / 66 end
-		acc = acc + dt
-		if acc < 0.1 then return end
-		acc = 0
-
-		if hasPhys(planeIn) then
-			plane = planeIn
-		elseif not hasPhys(plane) then
-			plane = autoFind()
-		end
-
-		local ply = owner()
-		if not ply or not hasPhys(plane) then return end
-
-		net.start(NET)
-		net.writeEntity(plane)
-		net.send(ply)
-	end)
-
-	return
-end
-
--------------------------------------------------------------------------------
--- CLIENT
--------------------------------------------------------------------------------
-local C = {
-	panel = Color(10, 14, 18, 170),
-	edge  = Color(120, 200, 255, 110),
-	text  = Color(215, 235, 255, 255),
-	dim   = Color(150, 175, 195, 210),
-	good  = Color(140, 240, 160, 255),
-	warn  = Color(255, 190, 70, 255),
-	bad   = Color(255, 80, 70, 255),
-	amber = Color(255, 175, 45, 255),
-	cyan  = Color(90, 220, 255, 220),
-	empty = Color(40, 50, 60, 200),
-	shadow= Color(0, 0, 0, 170),
-}
-
-local fBig   = render.createFont("Roboto", 40, 700, true)
-local fSmall = render.createFont("Roboto", 16, 500, true)
-local fTiny  = render.createFont("Roboto", 13, 500, true)
+local NET = "planefly"
 
 local plane
+local camYaw, camPitch = 0, 0      -- свободный обзор вокруг самолёта
+local smoothPos, smoothAng
+local speed, throttle, stall, onGround = 0, 0, 0, 0
+local alt, vario = 0, 0
 
-net.receive(NET, function()
-	plane = net.readEntity()
-end)
-
+-------------------------------------------------------------------------------
+-- утилиты
+-------------------------------------------------------------------------------
 local function clamp(v, a, b)
 	if v < a then return a elseif v > b then return b end
 	return v
 end
 
-local function txt(s, x, y, align, font, col)
-	render.setFont(font or fSmall)
-	render.setColor(C.shadow)
-	render.drawText(x + 1, y + 1, s, align)
-	render.setColor(col or C.text)
-	render.drawText(x, y, s, align)
+local function angInput(key)
+	local ok, v = pcall(function() return input.isKeyDown(key) end)
+	return (ok and v) and 1 or 0
 end
 
-local function box(x, y, w, h)
-	render.setColor(C.panel)
-	render.drawRoundedBox(4, x, y, w, h)
-	render.setColor(C.edge)
-	render.drawRoundedBox(4, x, y, w, 2)
+-------------------------------------------------------------------------------
+-- приём данных
+-------------------------------------------------------------------------------
+net.receive(NET, function()
+	plane    = net.readEntity()
+	speed    = net.readFloat()
+	alt      = net.readFloat()
+	vario    = net.readFloat()
+	throttle = net.readFloat()
+	stall    = net.readFloat()
+	onGround = net.readFloat()
+end)
+
+-------------------------------------------------------------------------------
+-- камера
+-------------------------------------------------------------------------------
+hook.add("CalcView", "planeCam", function()
+	if not plane or not plane:isValid() then return end
+
+	local dt = timer.frametime()
+	if not dt or dt <= 0 then dt = 0.015 end
+
+	-- свободный обзор мышью: вращаем камеру ВОКРУГ самолёта
+	local mx, my = 0, 0
+	pcall(function() mx, my = input.getCursorPos() end)
+	local W, H = render.getResolution()
+	if W and W > 0 then
+		local dx = (mx - W * 0.5) / W       -- -0.5 .. 0.5
+		local dy = (my - H * 0.5) / H
+		camYaw = camYaw - dx * 90 * dt       -- обзор вокруг
+		camPitch = clamp(camPitch - dy * 60 * dt, -35, 35)
+		-- отпустил мышь в центр — камера плавно возвращается за хвост
+		if math.abs(dx) < 0.02 and math.abs(dy) < 0.02 then
+			camYaw = camYaw * (1 - math.min(1, 2.0 * dt))
+			camPitch = camPitch * (1 - math.min(1, 2.0 * dt))
+		end
+	end
+
+	local baseAng = plane:getAngles()
+	local targetAng = Angle(-6 + camPitch, baseAng[2] + camYaw, 0)
+
+	-- позиция: сзади по НАПРАВЛЕНИЮ КАМЕРЫ (а не по носу) + сглаживание
+	local fwd = Angle(0, targetAng[2], 0):getForward()
+	local wantPos = plane:getPos() - fwd * 520 + Vector(0, 0, 180)
+
+	if not smoothPos then smoothPos = wantPos end
+	if not smoothAng then smoothAng = targetAng end
+
+	local k = 1 - math.exp(-8 * dt)
+	smoothPos = Vector(
+		smoothPos[1] + (wantPos[1] - smoothPos[1]) * k,
+		smoothPos[2] + (wantPos[2] - smoothPos[2]) * k,
+		smoothPos[3] + (wantPos[3] - smoothPos[3]) * k
+	)
+
+	local k2 = 1 - math.exp(-10 * dt)
+	smoothAng = Angle(
+		smoothAng[1] + (targetAng[1] - smoothAng[1]) * k2,
+		smoothAng[2] + (((targetAng[2] - smoothAng[2] + 180) % 360) - 180) * k2,
+		0
+	)
+
+	return { origin = smoothPos, angles = smoothAng, fov = 82 }
+end)
+
+-------------------------------------------------------------------------------
+-- HUD
+-------------------------------------------------------------------------------
+local F_TINY = "DermaLarge"
+local COL = {
+	ok    = Color(150, 235, 255, 240),
+	dim   = Color(160, 190, 210, 150),
+	warn  = Color(255, 180, 60, 240),
+	bad   = Color(255, 80, 70, 240),
+	white = Color(240, 248, 255, 235),
+	shadow= Color(0, 0, 0, 160),
+}
+
+local function txt(s, x, y, font, col, alignH)
+	render.setFont(font or F_TINY)
+	render.setColor(COL.shadow)
+	render.drawText(x + 1, y + 1, s, alignH)
+	render.setColor(col or COL.white)
+	render.drawText(x, y, s, alignH)
 end
 
-hook.add("drawhud", "hud", function()
+hook.add("drawhud", "planeHud", function()
 	if not render.isHUDActive() then return end
-	if plane == nil or not plane:isValid() then return end
 
 	local W, H = render.getResolution()
 	if not W or W <= 0 then return end
 
-	local vel = plane:getVelocity()
-	local pos = plane:getPos()
-	local ang = plane:getAngles()
+	local cx, cy = W * 0.5, H * 0.5
 
-	local spd    = vel:getLength()
-	local alt    = pos[3]
-	local vario  = vel[3]
-	local pitch  = ang[1]
-	local roll   = ang[3]
-	local yaw    = ang[2] % 360
+	-- 1) ПРИЦЕЛ: круг в центре экрана (куда лететь)
+	render.setColor(COL.ok)
+	render.drawCircle(cx, cy, 34)
+	render.drawCircle(cx, cy, 30)
+	render.drawLine(cx - 46, cy, cx - 36, cy)
+	render.drawLine(cx + 36, cy, cx + 46, cy)
+	render.drawLine(cx, cy - 46, cx, cy - 36)
+	render.drawLine(cx, cy + 36, cx, cy + 46)
 
-	local sc = clamp(W / 1920, 0.6, 1.4)
-	local pw, ph = math.floor(640 * sc), math.floor(96 * sc)
-	local px = math.floor(W * 0.5 - pw * 0.5)
-	local py = math.floor(H - ph - 36 * sc)
-	local mid = px + pw * 0.5
+	-- 2) точка прицела (маленький кружок)
+	render.setColor(COL.white)
+	render.drawFilledCircle(cx, cy, 2)
 
-	box(px, py, pw, ph)
+	-- 3) горизонт: линия тангажа
+	if plane and plane:isValid() then
+		local ang = plane:getAngles()
+		local pitch = clamp(ang[1], -60, 60)
 
-	-- скорость
-	txt(tostring(math.round(spd / 39.37 * 3.6)), px + 24 * sc, py + 20 * sc,
-		TEXT_ALIGN.LEFT, fBig)
-	txt("км/ч", px + 26 * sc, py + 68 * sc, TEXT_ALIGN.LEFT, fTiny, C.dim)
+		render.setColor(Color(120, 220, 255, 110))
+		local yOff = pitch * 2.2
+		render.drawLine(cx - 160, cy + yOff, cx + 160, cy + yOff)
 
-	-- высота
-	txt(tostring(math.round(alt / 39.37)), px + pw - 24 * sc, py + 20 * sc,
-		TEXT_ALIGN.RIGHT, fBig)
-	txt("м", px + pw - 26 * sc, py + 68 * sc, TEXT_ALIGN.RIGHT, fTiny, C.dim)
-
-	-- вариометр
-	local vH = 44 * sc
-	local vTop = py + 24 * sc
-	local vn = clamp(vario / 39.37 / 100, -1, 1)
-	render.setColor(C.empty)
-	render.drawRect(mid - 4 * sc, vTop, 8 * sc, vH)
-	render.setColor(vn >= 0 and C.good or C.warn)
-	local fh = math.abs(vn) * (vH / 2)
-	if vn >= 0 then
-		render.drawRect(mid - 4 * sc, vTop + vH / 2 - fh, 8 * sc, fh)
-	else
-		render.drawRect(mid - 4 * sc, vTop + vH / 2, 8 * sc, fh)
+		-- крен: стрелка
+		local bank = ang[3]
+		local br = math.rad(bank)
+		render.setColor(Color(255, 200, 90, 200))
+		render.drawLine(cx, cy + 90, cx + math.sin(br) * 40, cy + 90 - math.cos(br) * 40)
 	end
 
-	-- тангаж: полоса
-	local tpW, tpH = 200 * sc, 10 * sc
-	local tpX, tpY = mid - tpW / 2, py + 22 * sc
-	render.setColor(C.empty)
-	render.drawRect(tpX, tpY, tpW, tpH)
-	render.setColor(C.dim)
-	for i = -2, 2 do
-		local tx = mid + (i / 2) * (tpW / 2)
-		render.drawRect(tx - 1, tpY + tpH - 5 * sc, 2, 5 * sc)
+	-- 4) цифры: скорость и высота (как в WT — по бокам)
+	local spd = math.round(speed / 39.37 * 3.6)
+	local hgt = math.round(alt / 39.37)
+
+	txt(tostring(spd), W * 0.5 - 220, H - 120, "DermaLarge", COL.white)
+	txt("км/ч", W * 0.5 - 216, H - 84, F_TINY, COL.dim)
+
+	txt(tostring(hgt), W * 0.5 + 220, H - 120, "DermaLarge", COL.white)
+	txt("м", W * 0.5 + 224, H - 84, F_TINY, COL.dim)
+
+	-- 5) вариометр: тонкая полоска справа
+	if vario then
+		local vn = clamp(vario / 600, -1, 1)
+		local bx, by = W * 0.5 + 300, H - 130
+		render.setColor(Color(40, 55, 65, 160))
+		render.drawRect(bx, by, 8, 60)
+		render.setColor(vn > 0 and COL.ok or COL.warn)
+		if vn > 0 then
+			render.drawRect(bx, by + 30 - math.abs(vn) * 30, 8, math.abs(vn) * 30)
+		else
+			render.drawRect(bx, by + 30, 8, math.abs(vn) * 30)
+		end
 	end
-	render.setColor(C.cyan)
-	render.drawRect(mid + clamp(pitch / 90, -1, 1) * (tpW / 2) - 1.5 * sc,
-		tpY - 3 * sc, 3 * sc, tpH + 6 * sc)
-	txt(math.round(pitch) .. "°", tpX + tpW + 8 * sc, tpY - 2 * sc,
-		TEXT_ALIGN.LEFT, fTiny, C.dim)
 
-	-- крен
-	local rx, ry, rr = mid + 130 * sc, py + 56 * sc, 22 * sc
-	render.setColor(C.empty)
-	render.drawCircle(rx, ry, rr)
-	render.setColor(C.dim)
-	render.drawRect(rx - rr - 6 * sc, ry - 1, (rr * 2 + 12) * sc, 2)
-	local br = math.rad(roll)
-	render.setColor(C.amber)
-	render.drawFilledCircle(rx + math.sin(br) * rr, ry - math.cos(br) * rr, 4 * sc)
+	-- 6) газ
+	local gasW = 140
+	local gx, gy = cx - gasW * 0.5, H - 60
+	render.setColor(Color(35, 45, 55, 170))
+	render.drawRect(gx, gy, gasW, 6)
+	render.setColor(COL.ok)
+	render.drawRect(gx, gy, gasW * clamp(throttle or 0, 0, 1), 6)
+	txt("GAS " .. math.round((throttle or 0) * 100) .. "%", cx, H - 48,
+		F_TINY, COL.dim, TEXT_ALIGN.CENTER)
 
-	-- курс
-	txt("HDG " .. math.round(yaw) .. "°", mid, py - 20 * sc,
-		TEXT_ALIGN.CENTER, fSmall, C.dim)
+	-- 7) сваливание
+	if (stall or 0) > 0.45 and math.floor(timer.curtime() * 3) % 2 == 0 then
+		txt("STALL", cx, cy + 120, "DermaLarge", COL.bad, TEXT_ALIGN.CENTER)
+	end
 
-	-- сваливание
-	if spd > 1 and spd < 900 and math.floor(timer.curtime() * 3) % 2 == 0 then
-		txt("STALL", mid, py - 46 * sc, TEXT_ALIGN.CENTER, fSmall, C.bad)
+	-- 8) нет данных
+	if not plane or not plane:isValid() then
+		if math.floor(timer.curtime() * 2) % 2 == 0 then
+			txt("нет связи с Plane: Flight", cx, cy - 140, F_TINY, COL.warn,
+				TEXT_ALIGN.CENTER)
+		end
 	end
 end)
