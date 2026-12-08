@@ -305,17 +305,17 @@ hook.add("Tick", "flight", function()
 			local fwd = Angle(0, st.yaw, 0):getForward()
 			local rightW = fwd:cross(Vector(0, 0, 1)):getNormalized()  -- в Source = ВПРАВО (-Y)
 
-			-- hErr: + = надо довернуть влево (yaw растёт), - = вправо
+			-- hErr: + = прицел правее, - = левее
 			local hErr = math.deg(math.atan2(aimWorld:dot(rightW), aimWorld:dot(fwd)))
 			-- вертикаль: + = прицел выше, а pitch>0 = нос вниз → минус
 			local vErr = math.deg(math.asin(clamp(aimWorld[3], -1, 1)))
 
-			-- крен в сторону поворота, если A/D молчат
-			if inBank == 0 then
-				rollWanted = clamp(hErr * 2.0, -CFG.bankMax, CFG.bankMax)  -- вправо => отриц. => верно
-			end
+			-- автокрен от мыши НЕ делаем: соглашение roll в Source
+			-- проверить нельзя, а неверный знак = самолёт валится не туда.
+			-- Крен — только A/D.
 
 			-- рыскание плавно к прицелу
+			-- поворот вправо (-Y) => yaw убывает, а hErr при этом +
 			wantYaw = (st.yaw - hErr) % 360
 
 			-- тангаж: стремимся к вертикали прицела (знак инвертирован)
