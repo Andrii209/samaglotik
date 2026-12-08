@@ -28,8 +28,9 @@ if SERVER then
 	end)
 
 	local function hasPhys(e)
-		return e ~= nil and e.isValid ~= nil and e:isValid()
-			and e:getPhysicsObject() ~= nil
+		if e == nil or e.isValid == nil or not e:isValid() then return false end
+		local ok, m = pcall(function() return e:getMass() end)
+		return ok and m ~= nil
 	end
 
 	-- если провода нет — ищем самый здоровый физический рядом с чипом
