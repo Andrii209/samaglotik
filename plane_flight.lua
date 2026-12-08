@@ -1,75 +1,70 @@
---@name Plane: Flight (A-18 port)
+--@name Plane: Flight
 --@author samaglotik
---@server
+--@shared
 
 -------------------------------------------------------------------------------
--- Порт E2-чипа "Leningrad's Flight" на StarfallEx.
+-- ПОЛЁТ ПРОПА — серверная половина.
 --
--- ВХОДЫ (wire):
---   Chair  (entity)  — кресло пилота (пилот = тот, кто в нём сидит)
---   Base   (entity)  — корпус (опционально; иначе ищется рядом с чипом)
---   Active (number)  — 1/0, включить/выключить полёт
---   W A S D          — газ / торможение / крен
---   AirBreak         — воздушный тормоз (газ на 55%)
---   Cam/wirelink     — не портируется (см. низ файла)
+-- Что делает:
+--   * двигает ОДИН проп (никакой аэродинамики);
+--   * плавно: разгон/торможение с инерцией, поворот с ограничением угловой
+--     скорости, никаких рывков;
+--   * управление само включается, когда владелец чипа садится в кресло;
+--   * шлёт владельцу позицию/углы, чтобы клиентская половина сделала камеру.
 --
--- УПРАВЛЕНИЕ: W/S — газ, A/D — крен, мышь — куда летим.
--- Если провода W/S/A/D не подключены — используются клавиши игрока
--- (W/S — газ, A/D — крен).
+-- ПОДКЛЮЧЕНИЕ (провода):
+--   [Plane] -> проп самолёта
+--   [Seat]  -> кресло (опционально; без него ищет кресло рядом с пропом)
 --
--- Автор оригинального E2: Leningrad. Это порт логики, не копия файла.
+-- УПРАВЛЕНИЕ (когда сидишь в кресле):
+--   W / S   — нос вниз / вверх
+--   A / D   — крен влево / вправо
+--   мышь    — доворот носа за взглядом
+--   SHIFT   — быстрее, CTRL — медленнее
+--
+-- Пока владелец НЕ в кресле — самолёт стоит на месте.
 -------------------------------------------------------------------------------
 
--------------------------------------------------------------------------------
--- Константы (как в оригинале)
--------------------------------------------------------------------------------
-local EnginePower       = 550
-local AccelInc          = 2
-local DecelInc          = 2
-local RollSpeed         = -180
-local RotationMinSpeed  = 90
-local RotationMaxSpeed  = 90
-local LiftFactor        = 6
-local MinLift           = 25
-local AirBreakThrottle  = 55
-local AfterBurnerLimit  = 99
-local RotateDamper      = 10
-local ThrustDamper      = 10
-
-local MAX_SPEED         = 120   -- предел газа (как clamp 0..100 в оригинале)
+if SERVER then
 
 -------------------------------------------------------------------------------
--- Состояние
+-- Настройки (правь тут, без проводов)
 -------------------------------------------------------------------------------
-local Throttle      = 0
-local EngineOn      = false
-local Roll          = 0
-local AfterBurner   = 0
-local AirBreakState = false
+local CFG = {
+	speedIdle   = 0,      -- скорость в покое
+	speedMin    = 300,    -- с какой скорости начинается полёт
+	speedMax    = 4000,   -- предел
+	speedAccel  = 700,    -- разгон/торможение, u/s^2
 
-local Base, Chair, pilot, phys
+	pitchMax    = 55,     -- предел тангажа, град
+	pitchRate   = 45,     -- скорость тангажа, град/с
+	bankMax     = 70,     -- предел крена, град
+	bankRate    = 90,     -- скорость крена, град/с
+	bankReturn  = 2.0,    -- возврат крена к 0 без ввода
 
-local inW, inS, inA, inD = nil, nil, nil, nil     -- значения с проводов (могут быть nil)
-local inActive, inAirBreak = nil, nil
-local cfgBaseIn, cfgChairIn
+	smooth      = 6,      -- плавность доворота к цели
+	mouseGain   = 0.35,   -- насколько мышь вмешивается поверх клавиш
 
+	groundClear = 90,     -- ниже этой высоты не пускаем вниз
+}
+
+-------------------------------------------------------------------------------
+local st = {
+	pitch = 0, yaw = 0, bank = 0,
+	speed = CFG.speedIdle,
+}
+
+local plane, phys, seat, seatIn, planeIn, pilot
 local nextFind = 0
 
 -------------------------------------------------------------------------------
--- Wire-порты
+-- Wire
 -------------------------------------------------------------------------------
 if wire then
 	wire.adjustInputs(
-		{ "Base", "Chair", "Active", "W", "A", "S", "D", "AirBreak" },
-		{ "entity", "entity", "number", "number", "number", "number", "number", "number" },
-		{ "Корпус (иначе сам найдётся)", "Кресло пилота", "Включить полёт 1/0",
-		  "Газ (если не подключён — клавиша W)", "Крен влево", "Тормоз",
-		  "Крен вправо", "Воздушный тормоз" }
-	)
-	wire.adjustOutputs(
-		{ "Base", "Throttle", "AfterBurner", "Speed", "Alt", "Pilot" },
-		{ "entity", "number", "number", "number", "number", "entity" },
-		{ "Корпус", "Газ 0..100", "Форсаж 0/1", "Скорость u/s", "Высота u", "Пилот" }
+		{ "Plane", "Seat" },
+		{ "entity", "entity" },
+		{ "Проп самолёта", "Кресло (иначе найдётся рядом)" }
 	)
 end
 
@@ -78,12 +73,6 @@ end
 -------------------------------------------------------------------------------
 local clamp = math.clamp or function(v, a, b)
 	if v < a then return a elseif v > b then return b end
-	return v
-end
-
-local function num(v, def)
-	v = tonumber(v)
-	if v == nil or v ~= v then return def end
 	return v
 end
 
@@ -102,11 +91,19 @@ local function physOf(e)
 	return p
 end
 
+-- плавное приближение к цели: не зависит от FPS, без рывков
+local function approach(cur, target, rate, dt)
+	local d = target - cur
+	local maxStep = rate * dt
+	if math.abs(d) <= maxStep then return target end
+	return cur + (d > 0 and maxStep or -maxStep)
+end
+
 -------------------------------------------------------------------------------
--- Поиск корпуса и пилота
+-- Поиск пропа и кресла
 -------------------------------------------------------------------------------
-local function findBase()
-	if physOf(cfgBaseIn) then return cfgBaseIn end
+local function findPlane()
+	if physOf(planeIn) then return planeIn end
 
 	local ok, near = pcall(function()
 		return find.inSphere(chip():getPos(), 500, { chip() })
@@ -124,272 +121,282 @@ local function findBase()
 	return best
 end
 
+-- кресло: подключённое проводом, иначе ближайший vehicle к пропу
+local function findSeat()
+	if valid(seatIn) then return seatIn end
+	if not valid(plane) then return nil end
+
+	local ok, near = pcall(function()
+		return find.inSphere(plane:getPos(), 250, { chip(), plane })
+	end)
+	if not ok or not near then return nil end
+
+	-- в первую очередь настоящее кресло (gmod_chair), иначе любой vehicle
+	local fallback
+	for _, e in ipairs(near) do
+		if valid(e) then
+			local okC, cls = pcall(function() return e:getClass() end)
+			if okC and type(cls) == "string" then
+				if string.find(cls, "chair", 1, true) then return e end
+				if string.find(cls, "vehicle", 1, true) then fallback = fallback or e end
+			end
+		end
+	end
+	return fallback
+end
+
+-- пилот = владелец чипа, сидящий в кресле
 local function findPilot()
-	-- 1) кресло, подключённое проводом
-	if valid(cfgChairIn) then
-		local ok, players = pcall(function() return find.allPlayers() end)
-		if ok and players then
-			for _, p in ipairs(players) do
-				if valid(p) and p:isAlive() and p:inVehicle() then
-					local ok2, v = pcall(function() return p:getVehicle() end)
-					if ok2 and valid(v) and v == cfgChairIn then return p end
-				end
-			end
-		end
-		return nil
-	end
-
-	-- 2) любое кресло, привязанное к корпусу
-	if valid(Base) then
-		local okT, tbl = pcall(function() return constraint.getTable(Base) end)
-		if okT and istable(tbl) then
-			local seats = {}
-			for _, c in pairs(tbl) do
-				if istable(c) and istable(c.Entity) then
-					for _, e in pairs(c.Entity) do
-						if valid(e) then seats[e] = true end
-					end
-				end
-			end
-			local ok, players = pcall(function() return find.allPlayers() end)
-			if ok and players then
-				for _, p in ipairs(players) do
-					if valid(p) and p:isAlive() and p:inVehicle() then
-						local ok2, v = pcall(function() return p:getVehicle() end)
-						if ok2 and valid(v) and seats[v] then return p end
-					end
-				end
-			end
-		end
-	end
-
-	-- 3) владелец чипа (запасной вариант)
 	local o = owner()
-	if valid(o) and o:isAlive() then return o end
+	if not valid(o) then return nil end
+	local okAlive, alive = pcall(function() return o:isAlive() end)
+	if not okAlive or not alive then return nil end
+	local ok, inVeh = pcall(function() return o:inVehicle() end)
+	if not ok or not inVeh then return nil end
+
+	local ok2, veh = pcall(function() return o:getVehicle() end)
+	if not ok2 or not valid(veh) then return nil end
+
+	-- кресло должно быть тем самым (или тем, что привязано к пропу)
+	if valid(seat) and veh == seat then return o end
+
+	if valid(plane) then
+		local ok3, d = pcall(function() return (veh:getPos() - plane:getPos()):getLength() end)
+		if ok3 and d and d < 400 then return o end
+	end
 	return nil
 end
 
 -------------------------------------------------------------------------------
 -- attach / detach
 -------------------------------------------------------------------------------
-local engineSound
-
 local function attach(ent)
-	Base = ent
+	plane = ent
 	phys = physOf(ent)
+	local a = ent:getAngles()
+	st.pitch, st.yaw, st.bank = a[1], a[2], 0
+	st.speed = CFG.speedIdle
 
-	pcall(function() phys:wake() end)
+	pcall(function() phys:enableGravity(false) end)
+	pcall(function() phys:setDamping(0.2, 0.3) end)
+	pcall(function() phys:setAngleVelocity(Vector(0, 0, 0)) end)
 
-	-- звук двигателя: привязан к корпусу, питч зависит от газа
-	pcall(function()
-		engineSound = sound.create(ent, "acf_extra/airfx/fx/air_distant.wav", true)
-		if engineSound then
-			engineSound:setSoundLevel(9999)
-			engineSound:setVolume(1)
-			engineSound:play()
-		end
-	end)
-
-	printConsole("Plane: корпус найден. W/S — газ, A/D — крен, мышь — курс.")
+	printConsole("Plane: проп найден. Сядь в кресло — включается управление.")
 	return true
 end
 
 local function detach()
-	if engineSound then
-		pcall(function() engineSound:stop() end)
-		pcall(function() engineSound:destroy() end)
-		engineSound = nil
+	if valid(plane) then
+		local p = physOf(plane)
+		if p then
+			pcall(function() p:enableGravity(true) end)
+			pcall(function() p:setDamping(0.005, 0.01) end)
+			pcall(function() p:setAngleVelocity(Vector(0, 0, 0)) end)
+		end
 	end
-	Throttle = 0
-	Base, phys, pilot = nil, nil, nil
+	plane, phys, pilot = nil, nil, nil
+	st.speed = 0
 end
 
 -------------------------------------------------------------------------------
--- Входы Wire
+-- Входы
 -------------------------------------------------------------------------------
 if wire then
-	hook.add("Input", "ports", function(name, value)
-		if name == "Base" then
-			cfgBaseIn = value
+	hook.add("Input", "cfg", function(name, value)
+		if name == "Plane" then
+			planeIn = value
 			nextFind = 0
-		elseif name == "Chair" then
-			cfgChairIn = value
+		elseif name == "Seat" then
+			seatIn = value
 			nextFind = 0
-		elseif name == "Active" then
-			inActive = num(value, 0)
-		elseif name == "W" then
-			inW = num(value, 0)
-		elseif name == "S" then
-			inS = num(value, 0)
-		elseif name == "A" then
-			inA = num(value, 0)
-		elseif name == "D" then
-			inD = num(value, 0)
-		elseif name == "AirBreak" then
-			inAirBreak = num(value, 0)
 		end
 	end)
-end
-
--------------------------------------------------------------------------------
--- Чтение ввода (провод приоритетнее клавиши)
--------------------------------------------------------------------------------
-local function readInputs()
-	if not valid(pilot) then
-		return { active = inActive and inActive > 0, w = 0, s = 0, a = 0, d = 0, air = false }
-	end
-
-	local function key(k)
-		local ok, v = pcall(function() return pilot:keyDown(k) end)
-		return (ok and v) and 1 or 0
-	end
-
-	local w, s = inW, inS
-	local a, d = inA, inD
-	if w == nil then w = key(IN_KEY.FORWARD) end
-	if s == nil then s = key(IN_KEY.BACK) end
-	if a == nil then a = key(IN_KEY.MOVELEFT) end
-	if d == nil then d = key(IN_KEY.MOVERIGHT) end
-
-	local air
-	if inAirBreak ~= nil then
-		air = inAirBreak > 0
-	else
-		air = false
-	end
-
-	local active
-	if inActive ~= nil then
-		active = inActive > 0
-	else
-		active = true   -- без входа Active считаем что включено, пока есть пилот
-	end
-
-	return { active = active, w = w, s = s, a = a, d = d, air = air }
 end
 
 -------------------------------------------------------------------------------
 -- Тик
 -------------------------------------------------------------------------------
-local outAcc = 0
+local sendAcc = 0
 
 hook.add("Tick", "flight", function()
 	local now = timer.curtime()
 
 	if now >= nextFind then
 		nextFind = now + 1
-		if not valid(Base) or not phys or not phys:isValid() then
+		if not valid(plane) or not phys or not phys:isValid() then
 			detach()
-			local found = findBase()
+			local found = findPlane()
 			if found then attach(found) end
 		end
+		seat = findSeat()
 		pilot = findPilot()
-		Chair = cfgChairIn
 	end
 
-	if not valid(Base) or not phys or not phys:isValid() then return end
+	if not valid(plane) or not phys or not phys:isValid() then return end
 
 	local dt = game.getTickInterval()
 	if not dt or dt <= 0 then dt = 1 / 66 end
 
-	local inp = readInputs()
-
-	-- ===== звук ===========================================================
-	if engineSound and inp.active then
-		-- 100..200% газа -> 1.0..2.0x питч
-		pcall(function() engineSound:setPitch((100 + Throttle) / 100) end)
-	end
-
-	-- ===== активность =====================================================
-	if not inp.active then
-		Throttle = math.max(0, Throttle - DecelInc * 20 * dt)
-		outAcc = outAcc + dt
-		if wire and outAcc >= 0.1 then
-			outAcc = 0
-			pcall(function() wire.triggerOutput(chip(), "Throttle", Throttle) end)
-			pcall(function() wire.triggerOutput(chip(), "AfterBurner", 0) end)
-		end
-		return
-	end
-
 	pcall(function() phys:wake() end)
 
-	-- ===== газ ============================================================
-	Throttle = Throttle + (inp.w * AccelInc) - (inp.s * DecelInc)
-	Throttle = clamp(Throttle, 0, 100)
+	local flying = valid(pilot)
 
-	AfterBurner = (Throttle > AfterBurnerLimit) and 1 or 0
+	-- ===== ввод ============================================================
+	local inPitch, inBank, inSpeed = 0, 0, 0
 
-	if inp.air then
-		Throttle = AirBreakThrottle
+	if flying then
+		local function key(k)
+			local ok, v = pcall(function() return pilot:keyDown(k) end)
+			return (ok and v) and 1 or 0
+		end
+
+		inPitch = key(IN_KEY.BACK) - key(IN_KEY.FORWARD)     -- W вверх, S вниз
+		inBank  = key(IN_KEY.MOVERIGHT) - key(IN_KEY.MOVELEFT)
+		inSpeed = key(IN_KEY.SPEED or IN_KEY.JUMP) - key(IN_KEY.WALK or IN_KEY.DUCK)
 	end
 
-	-- ===== ориентация: тянем нос за взглядом пилота ======================
-	local ang = Base:getAngles()
-	local targetP = 0
-	local targetY = ang[2]
+	-- ===== скорость ========================================================
+	local targetSpeed
+	if flying then
+		if inSpeed > 0 then
+			targetSpeed = CFG.speedMax
+		elseif inSpeed < 0 then
+			targetSpeed = CFG.speedIdle
+		else
+			targetSpeed = math.max(st.speed, CFG.speedMin)   -- держим крейсер
+		end
+	else
+		targetSpeed = CFG.speedIdle                           -- без пилота стоим
+	end
 
-	if valid(pilot) then
-		local okA, aim = pcall(function() return pilot:getAimVector() end)
-		if okA and aim then
-			targetY = math.deg(math.atan2(aim[2], aim[1]))
-			targetP = -math.deg(math.asin(clamp(aim[3], -1, 1)))
+	-- плавный разгон/торможение, а не мгновенная скорость
+	st.speed = approach(st.speed, targetSpeed, CFG.speedAccel, dt)
+
+	-- ===== ориентация ======================================================
+	local targetPitch = 0
+	local targetBank = 0
+
+	if flying then
+		-- клавиши задают цель, ограниченную пределами
+		targetPitch = inPitch * CFG.pitchMax
+		targetBank  = inBank * CFG.bankMax
+
+		-- мышь мягко добавляет поверх клавиш (если клавиши молчат)
+		if inPitch == 0 and inBank == 0 then
+			local okA, aim = pcall(function() return pilot:getAimVector() end)
+			if okA and aim then
+				local aimYaw = math.deg(math.atan2(aim[2], aim[1]))
+				local aimPitch = -math.deg(math.asin(clamp(aim[3], -1, 1)))
+				targetPitch = aimPitch * CFG.mouseGain
+				targetBank = clamp(angDiff(aimYaw, st.yaw) * 1.2, -CFG.bankMax, CFG.bankMax)
+			end
 		end
 	end
 
-	-- ограничение скорости поворота (RotationSpeed из оригинала)
-	local rot = RotationMaxSpeed
-	local dy = clamp(angDiff(targetY, ang[2]), -rot * dt, rot * dt)
-	local dp = clamp(targetP - ang[1], -rot * dt, rot * dt)
+	-- плавное движение к цели
+	st.pitch = approach(st.pitch, clamp(targetPitch, -CFG.pitchMax, CFG.pitchMax),
+		CFG.pitchRate, dt)
+	st.bank = approach(st.bank, clamp(targetBank, -CFG.bankMax, CFG.bankMax),
+		CFG.bankRate, dt)
 
-	-- крен: A/D жёстко, иначе сам координирует вираж
-	local rollTarget
-	if inp.a ~= inp.d then
-		-- A/D: жёсткий крен (RollSpeed = -180)
-		rollTarget = (inp.d - inp.a) * RollSpeed
-	else
-		-- без A/D крен сам следует за виражом (координированный поворот)
-		rollTarget = clamp(dy * 80, -70, 70)
+	if not flying then
+		-- без пилота выравниваемся
+		st.pitch = approach(st.pitch, 0, CFG.pitchRate * 0.5, dt)
+		st.bank = approach(st.bank, 0, CFG.bankReturn * 20, dt)
 	end
 
-	local newAng = Angle(ang[1] + dp, (ang[2] + dy) % 360, ang[3] + (rollTarget - ang[3]) * math.min(1, 6 * dt))
-	pcall(function() Base:setAngles(newAng) end)
+	-- вираж возникает от крена (плавно, а не за счёт мыши)
+	if st.speed > 100 then
+		local turnRate = math.deg(math.atan(600 * math.tan(math.rad(st.bank)) / st.speed))
+		st.yaw = (st.yaw + clamp(turnRate, -60, 60) * dt) % 360
+	end
+
+	-- ===== применяем =======================================================
+	local ang = Angle(st.pitch, st.yaw, st.bank)
+	pcall(function() phys:setAngles(ang) end)
 	pcall(function() phys:setAngleVelocity(Vector(0, 0, 0)) end)
 
-	-- ===== силы ===========================================================
-	local fwd = newAng:getForward()
-	local up = newAng:getUp()
-	local mass = 1
-	pcall(function() mass = Base:getMass() or 1 end)
+	local vel = ang:getForward() * st.speed
 
-	local Th = fwd * (EnginePower * (Throttle / 100))
-	local St = Base:getVelocity() * (-1 / ThrustDamper)
-	local Lift
-	if Throttle > MinLift then
-		Lift = Vector(0, 0, 1) * LiftFactor
-	else
-		Lift = Vector(0, 0, -2)
+	-- не закапываемся в землю
+	local okP, pos = pcall(function() return plane:getPos() end)
+	if okP and pos and pos[3] < CFG.groundClear and vel[3] < 0 then
+		vel = Vector(vel[1], vel[2], 0)
 	end
 
-	-- оригинал: applyForce((Th+St+Lift)*mass())
-	local force = (Th + St + Lift) * mass
-	pcall(function() Base:applyForceCenter(force) end)
+	pcall(function() phys:setVelocity(vel) end)
 
-	-- ===== телеметрия =====================================================
-	outAcc = outAcc + dt
-	if wire and outAcc >= 0.1 then
-		outAcc = 0
-		local vel = Base:getVelocity()
-		local pos = Base:getPos()
-		local function push(n, v) pcall(function() wire.triggerOutput(chip(), n, v) end) end
-		push("Base", Base)
-		push("Throttle", Throttle)
-		push("AfterBurner", AfterBurner)
-		push("Speed", vel:getLength())
-		push("Alt", pos[3])
-		if valid(pilot) then push("Pilot", pilot) end
+	-- ===== отдаём клиенту для камеры (20 Гц) =============================
+	sendAcc = sendAcc + dt
+	if sendAcc >= 0.05 then
+		sendAcc = 0
+		local ply = owner()
+		if valid(ply) then
+			net.start("plane_cam")
+			net.writeEntity(plane)
+			net.writeFloat(st.speed)
+			net.send(ply)
+		end
 	end
 end)
 
-hook.add("PlayerSpawn", "rescan", function() nextFind = 0 end)
 hook.add("deinitialize", "cleanup", function() detach() end)
+
+else -- ======================= CLIENT =====================================
+-- Плавная камера от хвоста пропа. Работает, если к чипу привязан starfall_hud.
+-------------------------------------------------------------------------------
+
+	local camPos, camAng, camFov
+	local targetEnt
+
+	-- плавное догоняние
+	local function smooth(cur, target, k, dt)
+		local f = 1 - math.exp(-k * dt)
+		return cur + (target - cur) * f
+	end
+
+	net.receive("plane_cam", function()
+		targetEnt = net.readEntity()
+		net.readFloat() -- скорость (пока не используем)
+	end)
+
+	hook.add("CalcView", "cam", function(pos, ang, fov)
+		if not targetEnt or not targetEnt:isValid() then return end
+
+		local dt = timer.frametime()
+		if not dt or dt <= 0 then dt = 0.015 end
+
+		-- точка камеры в локальных координатах пропа: сзади и выше
+		local localOffset = Vector(-420, 0, 120)
+		local desiredPos = targetEnt:localToWorld(localOffset)
+
+		-- смотрим немного вперёд от пропа, чтобы горизонт был стабильным
+		local desiredAng = targetEnt:getAngles()
+
+		if camPos == nil then
+			camPos = desiredPos
+			camAng = desiredAng
+			camFov = 90
+		end
+
+		-- жёсткость: позиция мягче, угол жёстче (иначе тошнит)
+		camPos = Vector(
+			smooth(camPos[1], desiredPos[1], 6, dt),
+			smooth(camPos[2], desiredPos[2], 6, dt),
+			smooth(camPos[3], desiredPos[3], 6, dt)
+		)
+		camAng = Angle(
+			smooth(camAng[1], desiredAng[1], 14, dt),
+			smooth(camAng[2], desiredAng[2], 14, dt),
+			smooth(camAng[3], desiredAng[3], 8, dt)
+		)
+
+		-- FOV от скорости: на разгоне чуть шире
+		local spd = 0
+		pcall(function() spd = targetEnt:getVelocity():getLength() end)
+		local wantFov = 90 + math.clamp(spd / 4000, 0, 1) * 15
+		camFov = smooth(camFov or 90, wantFov, 3, dt)
+
+		return { origin = camPos, angles = camAng, fov = camFov }
+	end)
+end
