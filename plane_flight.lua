@@ -40,6 +40,7 @@ local CFG = {
 	pitchRate   = 45,     -- скорость тангажа, град/с
 	bankMax     = 70,     -- предел крена, град
 	bankRate    = 90,     -- скорость крена, град/с
+	turnRate    = 70,     -- скорость рыскания, град/с
 	bankReturn  = 2.0,    -- возврат крена к 0 без ввода
 
 	smooth      = 6,      -- плавность доворота к цели
@@ -217,6 +218,10 @@ end
 -- Тик
 -------------------------------------------------------------------------------
 local sendAcc = 0
+local tellAcc = 0
+
+-- цель: точка «куда смотрит игрок», в мире
+local aimPoint = nil
 
 hook.add("Tick", "flight", function()
 	local now = timer.curtime()
@@ -243,6 +248,7 @@ hook.add("Tick", "flight", function()
 
 	-- ===== ввод ============================================================
 	local inPitch, inBank, inSpeed = 0, 0, 0
+	local aimWorld = nil
 
 	if flying then
 		local function key(k)
@@ -253,6 +259,10 @@ hook.add("Tick", "flight", function()
 		inPitch = key(IN_KEY.BACK) - key(IN_KEY.FORWARD)     -- W вверх, S вниз
 		inBank  = key(IN_KEY.MOVERIGHT) - key(IN_KEY.MOVELEFT)
 		inSpeed = key(IN_KEY.SPEED or IN_KEY.JUMP) - key(IN_KEY.WALK or IN_KEY.DUCK)
+
+		-- куда смотрит игрок
+		local okA, aim = pcall(function() return pilot:getAimVector() end)
+		if okA and aim then aimWorld = aim end
 	end
 
 	-- ===== скорость ========================================================
@@ -263,53 +273,73 @@ hook.add("Tick", "flight", function()
 		elseif inSpeed < 0 then
 			targetSpeed = CFG.speedIdle
 		else
-			targetSpeed = math.max(st.speed, CFG.speedMin)   -- держим крейсер
+			targetSpeed = math.max(st.speed, CFG.speedMin)
 		end
 	else
-		targetSpeed = CFG.speedIdle                           -- без пилота стоим
+		targetSpeed = CFG.speedIdle
 	end
-
-	-- плавный разгон/торможение, а не мгновенная скорость
 	st.speed = approach(st.speed, targetSpeed, CFG.speedAccel, dt)
 
-	-- ===== ориентация ======================================================
-	local targetPitch = 0
-	local targetBank = 0
+	-- ===== направление носа ===============================================
+	-- В Source: Angle(pitch,yaw,roll);
+	--   forward(p) = (cos p cos y, cos p sin y, -sin p)  →  pitch>0 = нос ВНИЗ
+	--   yaw: 0 = +X, 90 = +Y
+	--   «право» = -(forward × up) = (sin y, -cos y, 0)
+	local rollWanted = 0
+	local wantYaw = st.yaw
+	local wantPitch = st.pitch
 
 	if flying then
-		-- клавиши задают цель, ограниченную пределами
-		targetPitch = inPitch * CFG.pitchMax
-		targetBank  = inBank * CFG.bankMax
-
-		-- мышь мягко добавляет поверх клавиш (если клавиши молчат)
-		if inPitch == 0 and inBank == 0 then
-			local okA, aim = pcall(function() return pilot:getAimVector() end)
-			if okA and aim then
-				local aimYaw = math.deg(math.atan2(aim[2], aim[1]))
-				local aimPitch = -math.deg(math.asin(clamp(aim[3], -1, 1)))
-				targetPitch = aimPitch * CFG.mouseGain
-				targetBank = clamp(angDiff(aimYaw, st.yaw) * 1.2, -CFG.bankMax, CFG.bankMax)
-			end
+	-- клавиши тангажа: W = нос вверх (pitch уменьшается), S = вниз
+		if inPitch ~= 0 then
+			wantPitch = clamp(st.pitch - inPitch * 40, -CFG.pitchMax, CFG.pitchMax)
 		end
+
+		-- крен от A/D
+		if inBank ~= 0 then
+			rollWanted = inBank * CFG.bankMax
+		end
+
+		-- мышь: нос всегда стремится к прицелу
+		if aimWorld then
+			local fwd = Angle(0, st.yaw, 0):getForward()
+			local rightW = fwd:cross(Vector(0, 0, 1)):getNormalized()  -- в Source = ВПРАВО (-Y)
+
+			-- hErr: + = надо довернуть влево (yaw растёт), - = вправо
+			local hErr = math.deg(math.atan2(aimWorld:dot(rightW), aimWorld:dot(fwd)))
+			-- вертикаль: + = прицел выше, а pitch>0 = нос вниз → минус
+			local vErr = math.deg(math.asin(clamp(aimWorld[3], -1, 1)))
+
+			-- крен в сторону поворота, если A/D молчат
+			if inBank == 0 then
+				rollWanted = clamp(hErr * 2.0, -CFG.bankMax, CFG.bankMax)  -- вправо => отриц. => верно
+			end
+
+			-- рыскание плавно к прицелу
+			wantYaw = (st.yaw - hErr) % 360
+
+			-- тангаж: стремимся к вертикали прицела (знак инвертирован)
+			if inPitch == 0 then
+				wantPitch = clamp(-vErr, -CFG.pitchMax, CFG.pitchMax)
+			end
+
+			-- точка прицела для HUD
+			aimPoint = plane:getPos() + aimWorld * 2000
+		end
+	else
+		-- без пилота: выравнивание
+		wantPitch = 0
+		wantYaw = st.yaw
+		rollWanted = 0
+		aimPoint = nil
 	end
 
-	-- плавное движение к цели
-	st.pitch = approach(st.pitch, clamp(targetPitch, -CFG.pitchMax, CFG.pitchMax),
+	-- ===== плавно применяем ===============================================
+	st.yaw = (st.yaw + approach(0, angDiff(wantYaw, st.yaw), CFG.turnRate, dt)) % 360
+	st.pitch = approach(st.pitch, clamp(wantPitch, -CFG.pitchMax, CFG.pitchMax),
 		CFG.pitchRate, dt)
-	st.bank = approach(st.bank, clamp(targetBank, -CFG.bankMax, CFG.bankMax),
+	st.bank = approach(st.bank, clamp(rollWanted, -CFG.bankMax, CFG.bankMax),
 		CFG.bankRate, dt)
-
-	if not flying then
-		-- без пилота выравниваемся
-		st.pitch = approach(st.pitch, 0, CFG.pitchRate * 0.5, dt)
-		st.bank = approach(st.bank, 0, CFG.bankReturn * 20, dt)
-	end
-
-	-- вираж возникает от крена (плавно, а не за счёт мыши)
-	if st.speed > 100 then
-		local turnRate = math.deg(math.atan(600 * math.tan(math.rad(st.bank)) / st.speed))
-		st.yaw = (st.yaw + clamp(turnRate, -60, 60) * dt) % 360
-	end
 
 	-- ===== применяем =======================================================
 	local ang = Angle(st.pitch, st.yaw, st.bank)
@@ -318,7 +348,6 @@ hook.add("Tick", "flight", function()
 
 	local vel = ang:getForward() * st.speed
 
-	-- не закапываемся в землю
 	local okP, pos = pcall(function() return plane:getPos() end)
 	if okP and pos and pos[3] < CFG.groundClear and vel[3] < 0 then
 		vel = Vector(vel[1], vel[2], 0)
@@ -326,7 +355,7 @@ hook.add("Tick", "flight", function()
 
 	pcall(function() phys:setVelocity(vel) end)
 
-	-- ===== отдаём клиенту для камеры (20 Гц) =============================
+	-- ===== отдаём клиенту позицию прицела (20 Гц) =========================
 	sendAcc = sendAcc + dt
 	if sendAcc >= 0.05 then
 		sendAcc = 0
@@ -335,7 +364,31 @@ hook.add("Tick", "flight", function()
 			net.start("plane_cam")
 			net.writeEntity(plane)
 			net.writeFloat(st.speed)
+			net.writeFloat((aimPoint and aimPoint[1]) or 0)
+			net.writeFloat((aimPoint and aimPoint[2]) or 0)
+			net.writeFloat((aimPoint and aimPoint[3]) or 0)
 			net.send(ply)
+		end
+	end
+
+	-- ===== отдаём клиенту оси для отладки (5 Гц) ==========================
+	tellAcc = tellAcc + dt
+	if tellAcc >= 0.2 then
+		tellAcc = 0
+		local ply = owner()
+		if valid(ply) and flying then
+			local okA2, aim = pcall(function() return pilot:getAimVector() end)
+			if okA2 and aim then
+				local a = Angle(0, st.yaw, 0)
+				local fwd, right = a:getForward(), a:getRight()
+				local hErr = math.deg(math.atan2(aim:dot(right), aim:dot(fwd)))
+				local vErr = math.deg(math.asin(clamp(aim[3], -1, 1)))
+				printConsole(string.format("aim: h=%.0f v=%.0f  sprint=%d  crouch=%d  chair=%s",
+					hErr, vErr,
+					(pilot:keyDown(IN_KEY.SPEED or IN_KEY.JUMP) and 1 or 0),
+					(pilot:keyDown(IN_KEY.WALK or IN_KEY.DUCK) and 1 or 0),
+					(valid(seat) and seat:getClass()) or "none"))
+			end
 		end
 	end
 end)
@@ -343,22 +396,54 @@ end)
 hook.add("deinitialize", "cleanup", function() detach() end)
 
 else -- ======================= CLIENT =====================================
--- Плавная камера от хвоста пропа. Работает, если к чипу привязан starfall_hud.
--------------------------------------------------------------------------------
+-- Прицел на встроенном HUD + плавная камера.
+-- Требует привязанного starfall_hud к процессору.
 
 	local camPos, camAng, camFov
 	local targetEnt
-
-	-- плавное догоняние
-	local function smooth(cur, target, k, dt)
-		local f = 1 - math.exp(-k * dt)
-		return cur + (target - cur) * f
-	end
+	local aimWX, aimWY, aimWZ = 0, 0, 0
+	local speedNow = 0
 
 	net.receive("plane_cam", function()
 		targetEnt = net.readEntity()
-		net.readFloat() -- скорость (пока не используем)
+		speedNow = net.readFloat()
+		aimWX = net.readFloat()
+		aimWY = net.readFloat()
+		aimWZ = net.readFloat()
 	end)
+
+	local function smooth(cur, target, k, dt)
+		return cur + (target - cur) * (1 - math.exp(-k * dt))
+	end
+
+	-- проекция 3D → экран
+	local function toScreen(world)
+		local resW, resH = render.getResolution()
+		if not resW or resW <= 0 then return nil end
+
+		local origin = render.getEyePos()
+		local ang = render.getAngles()
+
+		local d = (world - origin)
+		local f = ang:getForward()
+		local r = ang:getRight()
+		local u = ang:getUp()
+
+		local z = d:dot(f)
+		if z <= 1 then return nil end     -- за камерой
+		local x = d:dot(r)
+		local y = d:dot(u)
+
+		-- FOV берём из view setup (CalcView его меняет по скорости)
+		local fov = 90
+		local okV, vs = pcall(function() return render.getViewSetup(true) end)
+		if okV and vs and vs.fov then fov = vs.fov end
+
+		local fovScale = 1 / math.tan(math.rad(fov) * 0.5)
+		local sx = resW * 0.5 + (x / z) * fovScale * resH * 0.5
+		local sy = resH * 0.5 - (y / z) * fovScale * resH * 0.5
+		return sx, sy, z
+	end
 
 	hook.add("CalcView", "cam", function(pos, ang, fov)
 		if not targetEnt or not targetEnt:isValid() then return end
@@ -366,20 +451,13 @@ else -- ======================= CLIENT =====================================
 		local dt = timer.frametime()
 		if not dt or dt <= 0 then dt = 0.015 end
 
-		-- точка камеры в локальных координатах пропа: сзади и выше
-		local localOffset = Vector(-420, 0, 120)
-		local desiredPos = targetEnt:localToWorld(localOffset)
-
-		-- смотрим немного вперёд от пропа, чтобы горизонт был стабильным
+		local desiredPos = targetEnt:localToWorld(Vector(-420, 0, 120))
 		local desiredAng = targetEnt:getAngles()
 
 		if camPos == nil then
-			camPos = desiredPos
-			camAng = desiredAng
-			camFov = 90
+			camPos, camAng, camFov = desiredPos, desiredAng, 90
 		end
 
-		-- жёсткость: позиция мягче, угол жёстче (иначе тошнит)
 		camPos = Vector(
 			smooth(camPos[1], desiredPos[1], 6, dt),
 			smooth(camPos[2], desiredPos[2], 6, dt),
@@ -390,13 +468,41 @@ else -- ======================= CLIENT =====================================
 			smooth(camAng[2], desiredAng[2], 14, dt),
 			smooth(camAng[3], desiredAng[3], 8, dt)
 		)
-
-		-- FOV от скорости: на разгоне чуть шире
-		local spd = 0
-		pcall(function() spd = targetEnt:getVelocity():getLength() end)
-		local wantFov = 90 + math.clamp(spd / 4000, 0, 1) * 15
-		camFov = smooth(camFov or 90, wantFov, 3, dt)
+		camFov = smooth(camFov or 90, 90 + math.clamp(speedNow / 4000, 0, 1) * 15, 3, dt)
 
 		return { origin = camPos, angles = camAng, fov = camFov }
+	end)
+
+	hook.add("drawhud", "reticle", function()
+		if not render.isHUDActive() then return end
+		if not targetEnt or not targetEnt:isValid() then return end
+
+		local resW, resH = render.getResolution()
+		if not resW or resW <= 0 then return end
+
+		-- 1) кольцо перед самолётом (на линии его носа, далеко)
+		local nose = targetEnt:getPos() + targetEnt:getAngles():getForward() * 2000
+		local sx, sy, sz = toScreen(nose)
+		if sx then
+			render.setColor(Color(120, 220, 255, 230))
+			render.drawCircle(sx, sy, 16)
+			render.drawFilledCircle(sx, sy, 2)
+		end
+
+		-- 2) кружок туда, куда смотрит игрок
+		local aim = Vector(aimWX, aimWY, aimWZ)
+		local ax, ay, az = toScreen(aim)
+		if ax then
+			render.setColor(Color(255, 90, 70, 240))
+			render.drawCircle(ax, ay, 10)
+			render.drawLine(ax - 16, ay, ax + 16, ay)
+			render.drawLine(ax, ay - 16, ax, ay + 16)
+		end
+
+		-- 3) линия между ними
+		if sx and ax then
+			render.setColor(Color(255, 255, 255, 70))
+			render.drawLine(sx, sy, ax, ay)
+		end
 	end)
 end
