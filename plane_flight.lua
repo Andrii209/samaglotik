@@ -5,22 +5,22 @@
 -------------------------------------------------------------------------------
 -- ПОЛЁТ ПРОПА — серверная половина.
 --
--- Что делает:
---   * двигает ОДИН проп (никакой аэродинамики);
---   * плавно: разгон/торможение с инерцией, поворот с ограничением угловой
---     скорости, никаких рывков;
---   * управление само включается, когда владелец чипа садится в кресло;
---   * шлёт владельцу позицию/углы, чтобы клиентская половина сделала камеру.
+-- Модель: цель — ТОЧКА, куда смотрит пилот (getEyeTrace), а не направление.
+-- Самолёт доворачивает НОС к этой точке и подтягивается к ней, но:
+--   * не может лететь без скорости  → на земле не взлетит вертикально;
+--   * не может набирать высоту, если скорость меньше speedLift;
+--   * не может висеть: гравитация тянет вниз, пока есть скорость.
+-- Другими словами — это «самолёт», а не летающий куб.
 --
 -- ПОДКЛЮЧЕНИЕ (провода):
 --   [Plane] -> проп самолёта
---   [Seat]  -> кресло (опционально; без него ищет кресло рядом с пропом)
+--   [Seat]  -> кресло (опционально; без него ищет рядом)
 --
--- УПРАВЛЕНИЕ (когда сидишь в кресле):
---   W / S   — нос вниз / вверх
+-- УПРАВЛЕНИЕ (когда владелец в кресле):
+--   мышь    — куда поставить точку прицела
+--   SHIFT   — газ больше, CTRL — меньше
 --   A / D   — крен влево / вправо
---   мышь    — доворот носа за взглядом
---   SHIFT   — быстрее, CTRL — медленнее
+--   W / S   — быстрый тангаж вверх / вниз
 --
 -- Пока владелец НЕ в кресле — самолёт стоит на месте.
 -------------------------------------------------------------------------------
@@ -31,22 +31,28 @@ if SERVER then
 -- Настройки (правь тут, без проводов)
 -------------------------------------------------------------------------------
 local CFG = {
-	speedIdle   = 0,      -- скорость в покое
-	speedMin    = 300,    -- с какой скорости начинается полёт
-	speedMax    = 4000,   -- предел
-	speedAccel  = 700,    -- разгон/торможение, u/s^2
+	-- скорость
+	speedIdle   = 0,      -- без газа
+	speedMin    = 900,    -- минимальная, чтобы держаться в воздухе
+	speedMax    = 4200,
+	speedAccel  = 450,    -- разгон/торможение, u/s^2
+	speedLift   = 1100,   -- ниже этой скорости нельзя набирать высоту
 
-	pitchMax    = 55,     -- предел тангажа, град
-	pitchRate   = 45,     -- скорость тангажа, град/с
-	bankMax     = 70,     -- предел крена, град
-	bankRate    = 90,     -- скорость крена, град/с
-	turnRate    = 70,     -- скорость рыскания, град/с
-	bankReturn  = 2.0,    -- возврат крена к 0 без ввода
+	-- гравитация: тянет вниз, если скорость мала (не даёт висеть/взлетать с места)
+	gravity     = 300,
 
-	smooth      = 6,      -- плавность доворота к цели
-	mouseGain   = 0.35,   -- насколько мышь вмешивается поверх клавиш
+	-- доворот носа
+	pitchMax    = 60,
+	pitchRate   = 50,     -- град/с
+	bankMax     = 65,
+	bankRate    = 80,
+	turnRate    = 65,     -- рыскание, град/с
 
-	groundClear = 90,     -- ниже этой высоты не пускаем вниз
+	-- подтягивание к точке прицела
+	reachDist   = 3000,   -- ближе не подтягиваемся (иначе дёргает)
+	reachPull   = 0.55,   -- доля скорости на подтягивание
+
+	groundClear = 90,
 }
 
 -------------------------------------------------------------------------------
@@ -219,9 +225,8 @@ end
 -------------------------------------------------------------------------------
 local sendAcc = 0
 local tellAcc = 0
-
--- цель: точка «куда смотрит игрок», в мире
 local aimPoint = nil
+local velZ = 0          -- вертикальная скорость (своя «гравитация»)
 
 hook.add("Tick", "flight", function()
 	local now = timer.curtime()
@@ -248,7 +253,7 @@ hook.add("Tick", "flight", function()
 
 	-- ===== ввод ============================================================
 	local inPitch, inBank, inSpeed = 0, 0, 0
-	local aimWorld = nil
+	local aim = nil
 
 	if flying then
 		local function key(k)
@@ -256,13 +261,26 @@ hook.add("Tick", "flight", function()
 			return (ok and v) and 1 or 0
 		end
 
-		inPitch = key(IN_KEY.BACK) - key(IN_KEY.FORWARD)     -- W вверх, S вниз
+		inPitch = key(IN_KEY.BACK) - key(IN_KEY.FORWARD)
 		inBank  = key(IN_KEY.MOVERIGHT) - key(IN_KEY.MOVELEFT)
 		inSpeed = key(IN_KEY.SPEED or IN_KEY.JUMP) - key(IN_KEY.WALK or IN_KEY.DUCK)
 
-		-- куда смотрит игрок
-		local okA, aim = pcall(function() return pilot:getAimVector() end)
-		if okA and aim then aimWorld = aim end
+		-- ТОЧКА прицела: куда игрок смотрит (trace в мир)
+		local okT, tr = pcall(function() return pilot:getEyeTrace() end)
+		if okT and tr then
+			local okH, hit = pcall(function() return tr.Hit end)
+			local okP, hp = pcall(function() return tr.HitPos end)
+			if okH and hit and okP and hp then
+				aim = Vector(hp[1], hp[2], hp[3])
+			end
+		end
+		-- если не попали в мир (смотрим в небо) — берём точку далеко по взгляду
+		if aim == nil then
+			local okA, av = pcall(function() return pilot:getAimVector() end)
+			if okA and av then
+				aim = plane:getPos() + av * 6000
+			end
+		end
 	end
 
 	-- ===== скорость ========================================================
@@ -281,81 +299,101 @@ hook.add("Tick", "flight", function()
 	st.speed = approach(st.speed, targetSpeed, CFG.speedAccel, dt)
 
 	-- ===== направление носа ===============================================
-	-- В Source: Angle(pitch,yaw,roll);
-	--   forward(p) = (cos p cos y, cos p sin y, -sin p)  →  pitch>0 = нос ВНИЗ
-	--   yaw: 0 = +X, 90 = +Y
-	--   «право» = -(forward × up) = (sin y, -cos y, 0)
 	local rollWanted = 0
 	local wantYaw = st.yaw
 	local wantPitch = st.pitch
 
-	if flying then
-	-- клавиши тангажа: W = нос вверх (pitch уменьшается), S = вниз
-		if inPitch ~= 0 then
-			wantPitch = clamp(st.pitch - inPitch * 40, -CFG.pitchMax, CFG.pitchMax)
+	if flying and aim then
+		local pos = plane:getPos()
+		local toAim = aim - pos
+
+		-- горизонтальный угол до точки
+		local fwd = Angle(0, st.yaw, 0):getForward()
+		local rightW = fwd:cross(Vector(0, 0, 1)):getNormalized()  -- в Source = вправо (-Y)
+
+		local flat = Vector(toAim[1], toAim[2], 0)
+		if flat:getLength() > 1 then
+			flat = flat:getNormalized()
+		else
+			flat = fwd
 		end
 
-		-- крен от A/D
+		local hErr = math.deg(math.atan2(flat:dot(rightW), flat:dot(fwd)))
+		-- вертикаль: pitch>0 = нос вниз, а toAim[3] > 0 = цель выше носа
+		local horizDist = math.sqrt(toAim[1] ^ 2 + toAim[2] ^ 2)
+		local vErr = math.deg(math.atan2(toAim[3], math.max(horizDist, 1)))
+
+		-- крен только A/D
 		if inBank ~= 0 then
 			rollWanted = inBank * CFG.bankMax
 		end
 
-		-- мышь: нос всегда стремится к прицелу
-		if aimWorld then
-			local fwd = Angle(0, st.yaw, 0):getForward()
-			local rightW = fwd:cross(Vector(0, 0, 1)):getNormalized()  -- в Source = ВПРАВО (-Y)
+		-- НОС К ТОЧКЕ: поворот вправо = yaw убывает
+		wantYaw = (st.yaw - hErr) % 360
+		wantPitch = clamp(-vErr, -CFG.pitchMax, CFG.pitchMax)
 
-			-- hErr: + = прицел правее, - = левее
-			local hErr = math.deg(math.atan2(aimWorld:dot(rightW), aimWorld:dot(fwd)))
-			-- вертикаль: + = прицел выше, а pitch>0 = нос вниз → минус
-			local vErr = math.deg(math.asin(clamp(aimWorld[3], -1, 1)))
-
-			-- автокрен от мыши НЕ делаем: соглашение roll в Source
-			-- проверить нельзя, а неверный знак = самолёт валится не туда.
-			-- Крен — только A/D.
-
-			-- рыскание плавно к прицелу
-			-- поворот вправо (-Y) => yaw убывает, а hErr при этом +
-			wantYaw = (st.yaw - hErr) % 360
-
-			-- тангаж: стремимся к вертикали прицела (знак инвертирован)
-			if inPitch == 0 then
-				wantPitch = clamp(-vErr, -CFG.pitchMax, CFG.pitchMax)
-			end
-
-			-- точка прицела для HUD
-			aimPoint = plane:getPos() + aimWorld * 2000
+		-- W/S — быстрый тангаж поверх
+		if inPitch ~= 0 then
+			wantPitch = clamp(st.pitch - inPitch * 40, -CFG.pitchMax, CFG.pitchMax)
 		end
-	else
-		-- без пилота: выравнивание
+
+		aimPoint = aim
+	elseif not flying then
 		wantPitch = 0
 		wantYaw = st.yaw
-		rollWanted = 0
 		aimPoint = nil
 	end
 
-	-- ===== плавно применяем ===============================================
 	st.yaw = (st.yaw + approach(0, angDiff(wantYaw, st.yaw), CFG.turnRate, dt)) % 360
 	st.pitch = approach(st.pitch, clamp(wantPitch, -CFG.pitchMax, CFG.pitchMax),
 		CFG.pitchRate, dt)
 	st.bank = approach(st.bank, clamp(rollWanted, -CFG.bankMax, CFG.bankMax),
 		CFG.bankRate, dt)
 
+	-- ===== ГРАВИТАЦИЯ и подъёмная сила ====================================
+	-- Набирать высоту можно, только если скорость выше speedLift.
+	local canClimb = st.speed > CFG.speedLift
+
+	if canClimb then
+		-- скорость сама держит высоту: гасим просадку
+		velZ = approach(velZ, 0, CFG.gravity * dt, dt)
+	else
+		-- медленно -> падаем
+		velZ = approach(velZ, -CFG.gravity, CFG.gravity * 2, dt)
+	end
+
 	-- ===== применяем =======================================================
 	local ang = Angle(st.pitch, st.yaw, st.bank)
 	pcall(function() phys:setAngles(ang) end)
 	pcall(function() phys:setAngleVelocity(Vector(0, 0, 0)) end)
 
-	local vel = ang:getForward() * st.speed
+	local fwdV = ang:getForward()
+	local vel = fwdV * st.speed
+
+	-- ТОЧКА-ЦЕЛЬ: подтягиваемся к ней, но не «проскакиваем».
+	-- Вектор на цель, ограниченный долей скорости — иначе бесконечный полёт.
+	if aimPoint and flying then
+		local toAim = aimPoint - plane:getPos()
+		local d = toAim:getLength()
+		if d > CFG.reachDist then
+			local pull = toAim:getNormalized() * (st.speed * CFG.reachPull)
+			vel = vel + pull
+		end
+	end
+
+	vel[3] = vel[3] + velZ
 
 	local okP, pos = pcall(function() return plane:getPos() end)
-	if okP and pos and pos[3] < CFG.groundClear and vel[3] < 0 then
-		vel = Vector(vel[1], vel[2], 0)
+	if okP and pos and pos[3] < CFG.groundClear then
+		if vel[3] < 0 then vel[3] = 0 end
+		velZ = 0
+		-- на земле разгон нужен, чтобы оторваться
+		if st.speed < CFG.speedLift then vel[3] = 0 end
 	end
 
 	pcall(function() phys:setVelocity(vel) end)
 
-	-- ===== отдаём клиенту позицию прицела (20 Гц) =========================
+	-- ===== телеметрия =====================================================
 	sendAcc = sendAcc + dt
 	if sendAcc >= 0.05 then
 		sendAcc = 0
@@ -371,24 +409,14 @@ hook.add("Tick", "flight", function()
 		end
 	end
 
-	-- ===== отдаём клиенту оси для отладки (5 Гц) ==========================
 	tellAcc = tellAcc + dt
 	if tellAcc >= 0.2 then
 		tellAcc = 0
 		local ply = owner()
 		if valid(ply) and flying then
-			local okA2, aim = pcall(function() return pilot:getAimVector() end)
-			if okA2 and aim then
-				local a = Angle(0, st.yaw, 0)
-				local fwd, right = a:getForward(), a:getRight()
-				local hErr = math.deg(math.atan2(aim:dot(right), aim:dot(fwd)))
-				local vErr = math.deg(math.asin(clamp(aim[3], -1, 1)))
-				printConsole(string.format("aim: h=%.0f v=%.0f  sprint=%d  crouch=%d  chair=%s",
-					hErr, vErr,
-					(pilot:keyDown(IN_KEY.SPEED or IN_KEY.JUMP) and 1 or 0),
-					(pilot:keyDown(IN_KEY.WALK or IN_KEY.DUCK) and 1 or 0),
-					(valid(seat) and seat:getClass()) or "none"))
-			end
+			printConsole(string.format("spd=%d  climb=%s  aim=%s",
+				math.round(st.speed), tostring(canClimb),
+				aim and string.format("%.0f,%.0f,%.0f", aim[1], aim[2], aim[3]) or "nil"))
 		end
 	end
 end)
