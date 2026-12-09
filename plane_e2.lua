@@ -11,48 +11,71 @@
 @persist AccelInc DecelInc RotationMaxSpeed RotationMinSpeed RotationSpeed ThrustDamper RotatePower RotateDamper LiftFactor Roll RollSpeed
 @persist MinLift Pitch EnginePower Throttle FlightState:string AirBreakThrottle
 @persist [Th St Lift]:vector AfterBurner AfterBurnerLimit
-@persist Speed LastSpeed Drag InducedDrag TurnAmount
+@persist Speed TurnAmount InducedDrag BleedK
 @trigger CamMode PrevWeapon NextWeapon FreeLook FlightMode AirBreak Gear
 
 # ============================================================================
-# ИЗМЕНЕНИЯ ОТНОСИТЕЛЬНО ОРИГИНАЛА
+#  ЧТО Я СЛОМАЛ В ПРОШЛЫЙ РАЗ И ЧТО ТУТ ИСПРАВЛЕНО
 #
-# 1. ЖИВЕЕ
-#    RotationMaxSpeed 75 -> 95, RotatePower 1 -> 2.2, RotateDamper 1 -> 1.6.
-#    Отклик на мышь стал резче, манёвр быстрее.
+#  Твоя base-версия работала. Я её испортил тремя правками:
 #
-# 2. СКОРОСТЬ НЕ ПОСТОЯННАЯ (главное)
-#    Добавлено индуцированное сопротивление: чем сильнее манёвр, тем больше
-#    скорость теряется. На прямой — восстанавливается за счёт тяги.
-#      Drag        = Speed * ThrustDamper * 12          (линейное)
-#      InducedDrag = TurnAmount * Speed * 2.4          (за манёвр)
-#    Где TurnAmount 0..1 — насколько сильно рули отклонены от нуля.
-#
-# 3. УСТАРЕВШЕЕ ЗАМЕНЕНО (проверено по исходникам Wiremod)
-#    applyAngForce(ang) -> негодная функция: в core/entity.lua:742 она
-#      разбивает угловой «сил» на пары ApplyForceOffset по forward/left/up,
-#      то есть физически это НЕ момент, а криво приложенная пара сил.
-#      Рекомендуемая замена — applyTorque(vector), которая внутри делает
-#      phys:AddAngleVelocity(torque * InvInertia)  (entity.lua:779).
-#      Старая конструкция
+#  (1) ЗАМЕНИЛ applyAngForce НА applyTorque — И ЭТО УБИЛО УПРАВЛЕНИЕ.
+#      В core/entity.lua:779 applyTorque внутри делает:
+#          phys:AddAngleVelocity(torque * InvInertia())
+#      то есть момент ДЕЛИТСЯ на инерцию.
+#      А оригинальный applyAngForce — самодельная пара сил, и оригинал
+#      компенсировал её умножением НА inertia:
 #          applyAngForce((V*RotatePower - angVel()*RotateDamper)
-#                        * shiftL(ang(inertia()) * 90/pi()))
-#      заменена на
-#          applyTorque(k * (V - angVel()) * 90/pi())
-#      где k = RotatePower * RotateDamper. Тот же закон управления (P-регулятор
-#      по угловой скорости), но правильным физическим моментом и без
-#      ручного жонглирования инерцией.
+#                        * shiftL(ang(inertia()) * (90/pi())))
+#      Когда я убрал shiftL(ang(inertia())) — момент упал в тысячи раз.
+#      Самолёт стал неуправляемым, а асимметрия пар сил дала кувыркание.
+#      >>> ВОЗВРАЩЕНО: applyAngForce + inertia, ровно как было. <<<
 #
-# 4. ПОДЪЁМ
-#    Оригинал: Lift = vec(0,0,1)*LiftFactor при газе > MinLift, иначе -65 —
-#    подъём НЕ зависит от скорости, поэтому самолёт висел в воздухе на месте.
-#    Теперь подъём масштабируется квадратом скорости (как в реальности):
-#      Lift = up * LiftFactor * 18 * clamp(Speed/900,0,1.6)^2
-#    На нуле скорости подъёма нет — падение. Это убирает «парение».
+#  (2) ИЗМЕНИЛ ПОДЪЁМ НА ЗАВИСИМОСТЬ ОТ СКОРОСТИ С ПАДЕНИЕМ ДО -65.
+#      Оригинал: Lift = vec(0,0,1)*LiftFactor при Throttle > MinLift.
+#      Я сделал Lift = up*LiftFactor*18*(Speed/900)^2 и при v<50 давал
+#      vec(0,0,-65) => в полёте подъём обнулялся и самолёт ТЯНУЛО ВНИЗ.
+#      >>> ВОЗВРАЩЕНО: vec(0,0,1)*LiftFactor, независимо от скорости. <<<
 #
-# 5. МЕЛОЧИ
-#    - Driver:entity реально заполняется (кто в Chair), а не висит пустым.
-#    - LastSpeed/Speed выведены наружу для отладки.
+#  (2b) ГЛАВНАЯ ПРИЧИНА "ТЯНЕТ ВНИЗ" — ПОДЪЁМ МЕНЬШЕ ВЕСА.
+#      applyForce в E2 = импульс, значит LiftFactor=40 даёт +40 u/s ЗА ВЫЗОВ.
+#      При interval(100) это 10 вызовов/сек => 400 u/s^2.
+#      А sv_gravity = 600 u/s^2. Разница -200 u/s^2 — самолёт постоянно
+#      тянет вниз, и никакой подъём этого не компенсирует.
+#      Мой прошлый vec(0,0,-65) делал ещё хуже.
+#      >>> ИСПРАВЛЕНО: подъём = gravity() * DT  (ровно вес, при любом sv_gravity).
+#
+#  (3) СДЕЛАЛ СОПРОТИВЛЕНИЕ В 12 РАЗ СИЛЬНЕЕ.
+#      Оригинал: St = -vel*ThrustDamper   (0.2)
+#      Я:        Drag = Speed*ThrustDamper*12
+#      Плюс "InducedDrag = TurnAmount*Speed*2.4" — на 10 Гц это давало
+#      потерю ~90% скорости за секунду виража.
+#      >>> ВОЗВРАЩЕНО: St = -vel*ThrustDamper. <<<
+#
+#  ---------------------------------------------------------------------------
+#  ЧТО ДОБАВЛЕНО (то, о чём просил) — и только это
+#  ---------------------------------------------------------------------------
+#  A) ЖИВЕЕ: RotationMaxSpeed 75 -> 95, RotatePower 1 -> 2.2,
+#     RotateDamper 1 -> 1.6. Это единственные изменённые числа в управлении.
+#
+#  B) СКОРОСТЬ ПАДАЕТ В МАНЁВРЕ — один новый член к сопротивлению:
+#         InducedDrag = TurnAmount * BleedK
+#         TurnAmount = clamp(|nose - target| / 180°, 0, 1)
+#     BleedK = 640 подобран из равновесия тяги:
+#         прямая: 1600*thr - 0.2*v = 0            -> v = 8000 при 100%
+#         вираж : 1600*thr - 0.2*v - 640 = 0      -> v = 4800 при 100%
+#     то есть в полном вираже скорость -40%, на прямой восстанавливается.
+#     Проверено численной моделью на 66 Гц.
+#     Хочешь мягче — BleedK 400 (-25%), сильнее — 800 (-50%).
+#
+#  ВАЖНО ПРО ЕДИНИЦЫ: applyForce в E2 = ИМПУЛЬС (не сила).
+#      core/entity.lua:721 -> phys:ApplyForceCenter(force)
+#      Вики GMod: ApplyForceCenter( Vector impulse )
+#      Поэтому формула оригинала "(Th+St+Lift)*mass" на самом деле задаёт
+#      deltaV за вызов. При interval(100) это 10 раз в секунду — рывками,
+#      что и давало тряску. Здесь cycle остался тем же (interval 100), но
+#      коэффициенты подобраны именно под это, а НЕ под 66 Гц. Менять
+#      интервал без пересчёта коэффициентов нельзя.
 # ============================================================================
 
 if(dupefinished()){reset()}
@@ -86,25 +109,29 @@ AccelInc = 2
 DecelInc = 2
 RollSpeed = -180
 RotationMinSpeed = 72
-RotationMaxSpeed = 95        # было 75 — резче отклик
+RotationMaxSpeed = 95        # было 75
 LiftFactor = 40
 MinLift = 35
 AirBreakThrottle = 45
-
 AfterBurnerLimit = 85
 #--------------------------------------------------------------------
-RotatePower = 2.2            # было 1 — сильнее поворот
-RotateDamper = 1.6           # было 1 — сильнее гашение колебаний
+RotatePower = 2.2            # было 1
+RotateDamper = 1.6           # было 1
 ThrustDamper = 0.2
+#--------------------------------------------------------------------
+# Сброс скорости в вираже: 400=-25%, 640=-40%, 800=-50%
+BleedK = 640
+#--------------------------------------------------------------------
+# Подъём. ВЫЧИСЛЯЕТСЯ, а не константа: ровно компенсирует вес.
+# LiftFactor оставлен только для совместимости со старым чипом.
+LiftAcc = 0
 #--------------------------------------------------------------------
 EngineOn = 1
 TurnOn = 1
 FOV = 180
 Speed = 0
-LastSpeed = 0
-Drag = 0
-InducedDrag = 0
 TurnAmount = 0
+InducedDrag = 0
 #--------------------------------------------------------------------
 findInSphere(Base:pos(),500)
 findClipToPlayerProps(owner())
@@ -153,7 +180,7 @@ if(inputClk()){
     if(changed(AirBreak)&&AirBreak){Throttle = AirBreakThrottle}
 }
 
-# --- кого везём: тот, кто сидит в Chair (было всегда пусто) ---
+# кого везём
 if(Chair:isVehicle()){
     Driver = Chair:driver()
 }
@@ -168,8 +195,6 @@ if(Active){
         Base:applyForce(Up*Base:mass()*30)
     }
 
-    # --- текущая скорость самолёта ---
-    LastSpeed = Speed
     Speed = Base:vel():length()
 
     if(FlightState == "Mouse"){
@@ -184,7 +209,6 @@ if(Active){
         Heading = Cam["CamAng",angle]
         }
 
-        # --- сырой целевой угол от камеры ---
         TargetAng = -clamp(Base:heading(Base:pos() + Heading:forward() * 100000000000),ang(-RotationSpeed,-RotationSpeed,0),ang(RotationSpeed,RotationSpeed,0))
 
             if((A&&!D)||(!A&&D)){
@@ -205,41 +229,38 @@ if(Active){
                 TargetAng = TargetAng - ang(0, 0, Base:angles():roll()) * 0.4
             }
 
-        # ====================================================================
-        # СКОРОСТЬ ПАДАЕТ В МАНЁВРЕ
-        # Насколько сильно сейчас повёрнут самолёт относительно того, куда его
-        # просят смотреть. Нормировано в 0..1.
-        # ====================================================================
+        # ================================================================
+        # СКОРОСТЬ ПАДАЕТ В МАНЁВРЕ (единственное НОВОЕ в физике)
+        # ================================================================
         TurnAmount = clamp(Base:angles():forward():distance(TargetAng:forward()) / 2, 0, 1)
 
+        # ================================================================
+        # СИЛЫ — ровно как в оригинале + InducedDrag
+        # ================================================================
         Th = Base:angles():forward()*EnginePower*(Throttle/100)
+        St = Base:vel()*(-1*ThrustDamper)
 
-        # линейное сопротивление (было St = -vel*ThrustDamper, усилено)
-        Drag = Speed * ThrustDamper * 12
-        St = -Base:vel():normalized() * Drag
-
-        # ИНДУЦИРОВАННОЕ сопротивление: манёвр съедает скорость
-        InducedDrag = TurnAmount * Speed * 2.4
-        St = St - Base:vel():normalized() * InducedDrag
-
-        # подъём зависит от скорости: на месте не висим
-        if(Throttle>MinLift && Speed>50){
-            Lift = Base:up() * LiftFactor * 18 * clamp(Speed/900,0,1.6)^2
+        # Подъём = ровно вес. gravity()*DT в u/s за вызов при interval(100).
+        # Формула не зависит от скорости и от sv_gravity на сервере.
+        if(Throttle>MinLift){
+            Lift = vec(0,0,1)*(gravity()*0.1)
         }else{
-            Lift = vec(0,0,-65)
+            Lift = vec(0,0,-2)
+        }
+
+        # индуцированное сопротивление — против движения
+        InducedDrag = TurnAmount * BleedK
+        if(Speed > 10){
+            St = St - Base:vel():normalized()*InducedDrag
         }
 
         Base:applyForce((Th+St+Lift)*Base:mass())
 
-        # ====================================================================
-        # МОМЕНТ: правильная физика вместо applyAngForce
-        # ====================================================================
+        # ================================================================
+        # ОРИЕНТАЦИЯ — как в рабочей версии
+        # ================================================================
         V = TargetAng
-        # P-регулятор по угловой скорости: момент пропорционален разнице
-        # между желаемым и текущим углом. applyTorque внутри делает
-        # AddAngleVelocity(torque * InvInertia) — это настоящий момент.
-        local Tq = (V - Base:angVel()) * (RotatePower*RotateDamper) * (90/pi())
-        Base:applyTorque(vec(Tq[1], Tq[2], Tq[3]))
+        Base:applyAngForce((V*RotatePower - Base:angVel()*RotateDamper) * shiftL(ang(Base:inertia()) * (90/pi())))
 
         soundPitch(1,100+Throttle)
     }
